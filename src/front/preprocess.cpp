@@ -904,7 +904,8 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm) {
     if (included("fcntl.h"))
         text("F_RDADVISE 44\nF_RDAHEAD 45\nF_NOCACHE 48\nF_GETPATH 50\nF_FULLFSYNC 51\n");
     if (included("mach/mach.h") || included("mach/mach_init.h") || included("mach/task.h") || included("mach/vm_map.h")
-        || included("mach/semaphore.h") || included("mach/mach_error.h") || included("mach/vm_statistics.h"))
+        || included("mach/semaphore.h") || included("mach/mach_error.h") || included("mach/vm_statistics.h")
+        || included("mach/mach_time.h"))
         text("KERN_SUCCESS 0\nKERN_INVALID_ARGUMENT 4\nKERN_FAILURE 5\nKERN_ABORTED 14\nKERN_OPERATION_TIMED_OUT 49\n"
              "SYNC_POLICY_FIFO 0\nMACH_PORT_NULL 0\nTASK_NULL 0\nMACH_TASK_BASIC_INFO 20\nMACH_TASK_BASIC_INFO_COUNT 12\n"
              "TASK_BASIC_INFO 18\nTASK_BASIC_INFO_64 18\nTASK_BASIC_INFO_COUNT 10\n"),
