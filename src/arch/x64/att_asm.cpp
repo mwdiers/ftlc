@@ -1912,6 +1912,12 @@ struct GasExpander {
                 r.append(text, k, e - k), k = e, start = false;
                 continue;
             }
+            if (c == '\'') { // the character 'k', not the name k
+                char v;
+                usize n = asm_character(text, k, v);
+                r.append(text, k, n), k += n, start = false;
+                continue;
+            }
             usize e = k;
             while (e < text.size() && word_char(text[e])) ++e;
             if (e == k) {
