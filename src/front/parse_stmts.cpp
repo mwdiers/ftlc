@@ -979,7 +979,31 @@ void Parser::define_asm_functions() {
         prog_.asm_refs[i64(s)].push_back(
             {asm_files_[it->second.first].host, nullptr, i64(it->second.second), a64 ? 0u : 1u, 'j'});
         f->body = asm_defined_body(f, s);
+        if (f->ty->variadic) asm_variadic_.emplace(f, s);
+        else if (f->ty->params.empty()) asm_no_params_.emplace(f, s);
     }
+}
+
+// Apple's arm64 calls put the variable arguments on the stack, 8 bytes each. FTLC's variadic functions take a pointer to
+// just that as their last parameter, so a call from assembly only has to add it.
+Func* Parser::asm_variadic_stub(Func* f, SrcLoc loc) {
+    int ints = 0, floats = 0;
+    for (const Type* p : f->ty->params) ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
+    if (ints > 7 || floats > 8)
+        fatal(loc, "assembly: a call of variadic function '{}' with more than 7 fixed parameters", interner().name(f->name));
+    String code;
+    for (u32 w : {0x910003E0u | u32(ints), 0x14000000u}) // mov xN, sp; b f
+        for (int k = 0; k < 4; ++k) code += char(w >> (8 * k));
+    lx_.strings.push_back(std::move(code));
+    usize s = lx_.strings.size() - 1;
+    Func* stub = arena().make<Func>();
+    stub->name = interner().intern("__ftl_asm_variadic" + std::to_string(s));
+    stub->ty = func(void_type, {}, false);
+    stub->loc = loc;
+    stub->body = asm_defined_body(stub, s);
+    prog_.funcs.push_back(stub);
+    prog_.asm_refs[i64(s)].push_back({f, nullptr, 0, 4, 'j'});
+    return stub;
 }
 
 // Assembly calls through registers that may hold the id of a C function. One stub for each register passes an address on
@@ -1065,7 +1089,7 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
             fatal(where, "assembly: FTLC does not support the absolute address of code label '{}' of another file "
                   "(FTLC places each function itself)", name);
         if (t.var && kind == 'j') fatal(where, "assembly: a jump or call to data '{}'", name);
-        if (t.c_fn && t.fn->ty->variadic)
+        if (t.c_fn && t.fn->ty->variadic && !(arch_info.arch == Arch::A64 && target_os_macos))
             fatal(where, "assembly: a call of variadic function '{}' (FTLC passes the extra arguments its own way, "
                   "not in SysV's registers)", name);
         auto scalar = [](const Type* p) {
@@ -1105,6 +1129,7 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
             Target t = target(r.name);
             if (t.missing) continue;
             check(t, r.kind, r.name);
+            if (t.c_fn && t.fn->ty->variadic) t.fn = asm_variadic_stub(t.fn, where);
             refs.push_back({t.fn, t.var, r.addend + t.off, r.at, r.kind});
         }
         af.host->body = asm_defined_body(af.host, af.code);

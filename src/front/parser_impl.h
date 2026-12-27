@@ -3171,7 +3171,14 @@ class Parser {
     }
     void define_asm_functions();
     void define_asm_calls_by_id();
+    Func* asm_variadic_stub(Func* f, SrcLoc loc);
     Func* asm_by_id_ = nullptr;
+    // Functions defined by assembly but declared f(x, ...) or f(void), and their code; calls through a pointer of another
+    // type pass what that type says.
+    UnorderedMap<Func*, usize> asm_variadic_, asm_no_params_;
+    UnorderedMap<Func*, Func*> asm_wide_views_[2];
+    static const usize* asm_code_of(Func* f, const UnorderedMap<Func*, usize>& of);
+    Func* asm_view(Func* f, usize code, Type* fty);
     u32 asm_label(u32 sym, SrcLoc loc) const {
         auto it = lx_.asm_labels.find(u64{sym} << 32 | loc.line);
         return it == lx_.asm_labels.end() || depth() != 0 || in_runtime() ? 0 : it->second;
@@ -3289,7 +3296,7 @@ class Parser {
         Type* fty;
         usize built_fns, built_cls;
         usize built_wide = 0;
-        UnorderedMap<Func*, Func*> thunks;
+        UnorderedMap<Func*, Func*> thunks, asm_views{};
         String sk{}, c_key{};
         Vec<Func*> open_fns{};
         usize open_scanned = 0, open_epoch = 0;
