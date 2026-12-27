@@ -68,6 +68,8 @@ void Parser::finish_gates() {
                 for (Stmt* s : thr_used_ifs_) empty_if(s);
             for (Expr* e : thr_printfs_) *e = threads ? *e->b : *e->c;
             thr_printfs_.clear();
+            for (Expr* e : asm_va_args_) *e = asm_lists_made_ ? *e->b : *e->c;
+            asm_va_args_.clear();
             thr_known_ = threads;
             if (!ld_used_)
                 for (Stmt* s : ld_used_ifs_) empty_if(s);
