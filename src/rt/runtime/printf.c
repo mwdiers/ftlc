@@ -54,11 +54,11 @@ static char* __ftl_pos_arg(const char* p, char* base, const char** f) {
   }
   return base + off;
 }
-#if defined(__aarch64__) && defined(__linux__)
+#if (defined(__aarch64__) || defined(__x86_64__)) && defined(__linux__)
 char* __ftl_asm_format(const char* f, char* list);
 #endif
 void __ftl_vformat_out(const char* f, char* ap) {
-#if defined(__aarch64__) && defined(__linux__)
+#if (defined(__aarch64__) || defined(__x86_64__)) && defined(__linux__)
   if (__builtin_ftl_asm_lists() && (unsigned long)ap >> 56) { // assembly made the list
     ap = __ftl_asm_format(f, ap);
     if (ap) __ftl_vformat_out(f, ap);

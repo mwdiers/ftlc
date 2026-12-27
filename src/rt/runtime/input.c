@@ -932,7 +932,15 @@ static int __ftl_vscan_rare(const char* f, char* ap, int n, long start) {
   free(slots);
   return r < 0 ? (n ? n : r) : n + r;
 }
-int __ftl_vscan(const char* f, char* ap) { return __ftl_vscan_at(f, ap, __ftl_ipos + __ftl_idrop); }
+#if defined(__x86_64__) && defined(__linux__)
+int __ftl_asm_scan(const char* s, const char* f, char* list);
+#endif
+int __ftl_vscan(const char* f, char* ap) {
+#if defined(__x86_64__) && defined(__linux__)
+  if (__builtin_ftl_asm_lists() && (long)ap < 0) return __ftl_asm_scan(0, f, ap); // assembly made the list
+#endif
+  return __ftl_vscan_at(f, ap, __ftl_ipos + __ftl_idrop);
+}
 static int __ftl_sscan_one(const char* s, const char* f, char* ap) {
   int len = 0;
   for (f++; *f == 'l' || *f == 'h' || *f == 'z' || *f == 'j' || *f == 't' || *f == 'q'; f++)
@@ -974,6 +982,9 @@ static int __ftl_sscan_one(const char* s, const char* f, char* ap) {
   return 1;
 }
 int vsscanf(const char* s, const char* f, va_list ap) {
+#if defined(__x86_64__) && defined(__linux__)
+  if (__builtin_ftl_asm_lists() && (long)ap < 0) return __ftl_asm_scan(s, f, (char*)ap);
+#endif
   if (f[0] == '%') {
     int r = __ftl_sscan_one(s, f, (char*)ap);
     if (r != -2) return r;
