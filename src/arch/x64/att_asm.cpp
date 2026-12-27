@@ -471,12 +471,8 @@ struct Assembler {
                 return v;
             }
             if (c == '\'' && p + 1 < s.size()) {
-                char v = s[++p];
-                if (v == '\\' && p + 1 < s.size()) {
-                    usize k = StringView("bfnrt").find(v = s[++p]);
-                    if (k != StringView::npos) v = "\b\f\n\r\t"[k];
-                }
-                if (++p < s.size() && s[p] == '\'') ++p;
+                char v;
+                p += asm_character(s, p, v);
                 return v;
             }
             if (c < '0' || c > '9') return ok = false, 0;
@@ -1707,12 +1703,30 @@ Vec<StringView> asm_split(StringView s, char c) {
     return out;
 }
 
+usize asm_character(StringView s, usize k, char& value) {
+    if (k + 1 >= s.size() || s[k + 1] == '\n') return value = 0, 1;
+    usize n = 2;
+    value = s[k + 1];
+    if (value == '\\' && k + 2 < s.size() && s[k + 2] != '\n') {
+        value = s[k + 2], n = 3;
+        if (usize e = StringView("bfnrt").find(value); e != StringView::npos) value = "\b\f\n\r\t"[e];
+    }
+    return n + (k + n < s.size() && s[k + n] == '\'');
+}
+
 bool asm_number(StringView s, i64& v) {
     String unused;
     return Assembler(unused).number(s, v);
 }
 
 namespace {
+
+// The length of the character constant at s[k] if it has its last quote, else 0.
+usize closed_character(StringView s, usize k) {
+    char v;
+    usize n = asm_character(s, k, v);
+    return n > 2 && s[k + n - 1] == '\'' ? n : 0;
+}
 
 struct GasExpander {
     struct Macro {
@@ -1808,6 +1822,10 @@ struct GasExpander {
                     }
                     if (c == '"') quote = !quote;
                     if (quote) continue;
+                    if (usize n = c == '\'' ? closed_character(s, k) : 0) {
+                        k += n - 1;
+                        continue;
+                    }
                     depth += c == '(' ? 1 : c == ')' && depth ? -1 : 0;
                     if (depth || (commas ? c != ',' : c != ' ' && c != '\t')) continue;
                     if (!commas) {
@@ -1829,7 +1847,12 @@ struct GasExpander {
         s = asm_trim(s);
         bool quote = false, comma = false;
         int depth = 0;
-        for (char c : s) {
+        for (usize k = 0; k < s.size(); ++k) {
+            char c = s[k];
+            if (usize n = !quote && c == '\'' ? closed_character(s, k) : 0) {
+                k += n - 1;
+                continue;
+            }
             quote ^= c == '"';
             if (!quote) depth += c == '(' ? 1 : c == ')' && depth ? -1 : 0, comma |= c == ',' && !depth;
         }
@@ -2006,6 +2029,25 @@ struct GasExpander {
 
 }
 
+// Character constants as numbers: a comma, a semicolon or a quote in them separates nothing.
+static String character_numbers(StringView s) {
+    String out;
+    for (usize k = 0, quote = 0; k < s.size(); ++k) {
+        if (s[k] == '"') quote ^= 1;
+        else if (s[k] == '\n') quote = 0;
+        else if (quote && s[k] == '\\' && k + 1 < s.size()) out += s[k++];
+        else if (!quote && s[k] == '\'') {
+            char v;
+            usize n = asm_character(s, k, v);
+            out += closed_character(s, k) ? std::to_string(int(v)) : String(s.substr(k, n));
+            k += n - 1;
+            continue;
+        }
+        out += s[k];
+    }
+    return out;
+}
+
 String asm_expand(StringView text, String& out, usize* err_line) {
     GasExpander g;
     usize n = 0;
@@ -2020,7 +2062,8 @@ String asm_expand(StringView text, String& out, usize* err_line) {
             } else if (line[k] == '"' && (k == 0 || line[k - 1] != '\\')) {
                 q ^= 1;
             } else if (line[k] == '\'' && !q && k + 1 < line.size()) {
-                k += k + 2 < line.size() && line[k + 2] == '\'' ? 2 : 1;
+                char v;
+                k += asm_character(line, k, v) - 1;
             }
         out += g.cur;
         if (e < text.size()) out += '\n';
@@ -2029,6 +2072,7 @@ String asm_expand(StringView text, String& out, usize* err_line) {
     if (g.err.empty() && (g.depth || !g.conds.empty()))
         g.err = g.depth ? "a '.macro', '.rept' or '.irp' without its end" : "an '.if' without '.endif'";
     if (err_line) *err_line = n - 1;
+    if (out.contains('\'')) out = character_numbers(out);
     return g.err;
 }
 

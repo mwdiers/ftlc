@@ -1640,8 +1640,8 @@ String a64_plain_immediates(StringView text) {
         char c = text[k];
         if (c == '"' && (!k || text[k - 1] != '\\')) quote ^= 1;
         if (!quote && c == '\'' && k + 1 < text.size()) { // a character, which may be a quote or a slash
-            usize n = text[k + 1] == '\\' ? 3 : 2;
-            n += k + n < text.size() && text[k + n] == '\'';
+            char v;
+            usize n = asm_character(text, k, v);
             out += text.substr(k, n);
             k += n - 1, begins = 0;
             continue;

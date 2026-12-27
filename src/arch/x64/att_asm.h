@@ -19,6 +19,8 @@ String assemble_att(StringView text, String& out, Vec<AsmSymRef>* ext = nullptr,
                     Vec<Pair<String, usize>>* labels = nullptr, usize* align = nullptr, usize* failed_line = nullptr);
 Vec<StringView> asm_split(StringView s, char c);
 bool asm_number(StringView s, i64& v);
+// The length of the character constant at s[k], a quote: 'a', '\n' or without the last quote; and its value.
+usize asm_character(StringView s, usize k, char& value);
 String asm_expand(StringView text, String& out, usize* err_line = nullptr);
 int asm_data_width(StringView directive);
 StringView asm_trim(StringView s);
