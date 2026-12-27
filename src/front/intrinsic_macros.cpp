@@ -329,8 +329,21 @@ String intrinsic_defs() {
     }
     return r;
 }
+// The macros of <arm_neon.h>, which its section keeps next to its functions.
+String neon_macros() {
+    String r;
+    StringView pre(Ftl::prelude_source);
+    usize at = pre.find("//@section-c arm_neon.h");
+    StringView sec = pre.substr(at, pre.find("\n//@section", at + 1) - at);
+    for (usize pos = sec.find("\n#define "); pos != StringView::npos; pos = sec.find("\n#define ", pos + 1)) {
+        StringView ln = sec.substr(pos + 1, sec.find('\n', pos + 1) - pos);
+        if (ln[8] == 'v' || ln.starts_with("#define __ftln_")) r += ln;
+    }
+    return r;
+}
 const String& all_intrinsic_macros() {
     static String r = [] {
+        if constexpr (Ftl::arch_info.arch == Ftl::Arch::A64) return neon_macros();
         String s = intrinsic_defs() + intrinsic_macros;
         return s;
     }();

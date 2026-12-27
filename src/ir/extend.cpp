@@ -143,6 +143,11 @@ class ExtFolder {
                 int lanes = x86_vop_mask_lanes(i->imm);
                 return lanes && lanes < 64 ? F & ~((1ull << lanes) - 1) : 0;
             }
+            case Op::VToInt: {
+                if (arch_info.arch != Arch::A64 || (neon_insn(i->imm) & 0xBFE0FC00u) != 0x0E003C00u) return 0;  // umov
+                u32 lane = neon_insn(i->imm) >> 16 & 31;
+                return lane & 1 ? F & ~0xffull : lane & 2 ? F & ~0xffffull : lane & 4 ? F & ~0xffffffffull : 0;
+            }
             case Op::ZExt: return c(0) | 0xffffffff00000000ull;
             case Op::SExt: return c(0) >> 31 & 1 ? c(0) | 0xffffffff00000000ull : c(0) & 0x7fffffffull;
             case Op::Trunc: return c(0) & 0xffffffffull;

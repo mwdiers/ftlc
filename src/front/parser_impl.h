@@ -4092,7 +4092,8 @@ class Parser {
     UnorderedSet<const Func*> escalated_;
     Var* constant_object(Type* t, Vec<u8> img, Vec<Var::Reloc> relocs, SrcLoc loc);
     static bool packs_varargs(const Func* f) {
-        return f->ty->variadic && (!f->cls || !f->runtime);
+        if (!f->ty->variadic || (f->cls && f->runtime)) return false;
+        return !f->runtime || !interner().name(f->name).starts_with("__builtin_ftl_vn");  // the compiler expands those
     }
     Vec<Expr*> pack_varargs(Vec<Expr*> args, usize fixed, SrcLoc loc);
     Expr* rt_call(StringView name, Vec<Expr*> args, SrcLoc loc) { return call(rt(name), std::move(args), loc); }
@@ -4334,6 +4335,10 @@ class Parser {
     static bool is_intrinsic(const Type* t) {
         return t->is_struct() && t->sd && t->sd->fields.size() == 1 && t->sd->fields[0].ty->kind == TypeKind::Array
             && interner().name(t->sd->fields[0].name).starts_with("__ftl_v");
+    }
+    static bool is_neon_vector(const Type* t) {
+        return arch_info.arch == Arch::A64 && is_intrinsic(t) && !t->sd->user_class && !t->base
+            && (t->size == 8 || t->size == 16);
     }
     Type* intrinsic_vector(Type* t, SrcLoc loc) {
         return is_intrinsic(t) ? gnu_vector(t->sd->fields[0].ty->base, t->size, loc) : nullptr;

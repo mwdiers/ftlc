@@ -438,6 +438,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             bool locals = (f.blocks.size() <= 128 ? has_entry_allocas(f) : has_small_allocas(f)) && simplify_cfg(f);
             if (full) locals |= split_copy_words(f);
             if (full) locals |= expand_small_mem_copies(f, false, true);
+            if (full && arch_info.arch == Arch::A64 && vector_lane_accesses(m, f)) eliminate_dead_code(f), locals = true;
             bool promoted = (full || locals) && sroa(f, {.vectors = full, .scalars = locals, .small = true});
             if (promoted) simplify(f);
             if (full && if_convert(f, vectors_free(m, f), false, !promoted)) {

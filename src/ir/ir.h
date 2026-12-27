@@ -216,6 +216,29 @@ struct alignas(64) Inst {
 };
 static_assert(sizeof(Inst) == 64, "Inst: one cache line");
 
+// How an a64 VOp, VToInt or VMem fills in the registers of its instruction: imm is the instruction with zero
+// register fields, the form at neon_form_shift and flags or a register count above it.
+enum class NeonForm : u8 {
+    Copy = 0,         // a NEON builtin's plain copy; not in the IR
+    Unary = 1,        // d, n; for VMem: load a structure from ops[1] into the local ops[0]
+    Binary = 2,       // d, n, m
+    Tied = 3,         // d is ops[0] and then written, n[, m]; for VMem: store a structure to ops[0]
+    ToGpr = 5,        // VToInt: a general d, n
+    FromGpr = 7,      // d, a general n
+    InsertGpr = 8,    // d is ops[0], a general n
+    Table = 10,       // d, one to four consecutive n, m last
+    TableTied = 11,   // d is ops[0], one to four consecutive n, m last
+    Ternary = 12,     // d, n, m, a
+};
+inline constexpr u32 neon_form_shift = 32, neon_count_shift = 36;
+inline constexpr i64 neon_low_m = i64{1} << 36;  // m has a four-bit field, so it must be in v0-v15
+[[nodiscard]] inline NeonForm neon_form(i64 imm) { return static_cast<NeonForm>(u64(imm) >> neon_form_shift & 15); }
+[[nodiscard]] inline u32 neon_insn(i64 imm) { return u32(imm); }
+[[nodiscard]] constexpr i64 neon_imm(NeonForm f, u32 insn) { return i64(insn) | i64(f) << neon_form_shift; }
+// The registers of a VMem that loads or stores a structure, and the bytes in each.
+[[nodiscard]] inline u32 neon_count(i64 imm) { return u32(u64(imm) >> neon_count_shift & 7); }
+[[nodiscard]] inline u32 neon_reg_bytes(i64 imm) { return imm >> 30 & 1 ? 16 : 8; }
+
 [[nodiscard]] inline bool is_prefetch(const Inst* i) { return i->op == Op::VMem && i->ops.size() == 1; }
 [[nodiscard]] inline AsmOp asm_kind(const Inst* i) { return asm_imm_kind(i->imm); }
 [[nodiscard]] inline i64 asm_arg(const Inst* i) { return asm_imm_arg(i->imm); }

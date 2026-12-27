@@ -396,10 +396,28 @@ __ARM_FEATURE_IDIV 1
 __ARM_FEATURE_NUMERIC_MAXMIN 1
 __ARM_FEATURE_UNALIGNED 1
 __ARM_FP 14
+__ARM_NEON 1
+__ARM_NEON__ 1
 __ARM_PCS_AAPCS64 1
 __ARM_SIZEOF_MINIMAL_ENUM 4
 __ARM_SIZEOF_WCHAR_T 4
-)";
+)"
+#if defined(FTL_OS_MACOS) // what every Apple silicon Mac has, of the features that <arm_neon.h> covers
+    R"(__ARM_FEATURE_AES 1
+__ARM_FEATURE_COMPLEX 1
+__ARM_FEATURE_CRYPTO 1
+__ARM_FEATURE_DOTPROD 1
+__ARM_FEATURE_FP16_FML 1
+__ARM_FEATURE_FP16_SCALAR_ARITHMETIC 1
+__ARM_FEATURE_FP16_VECTOR_ARITHMETIC 1
+__ARM_FEATURE_FRINT 1
+__ARM_FEATURE_QRDMX 1
+__ARM_FEATURE_SHA2 1
+__ARM_FEATURE_SHA3 1
+__ARM_FEATURE_SHA512 1
+)"
+#endif
+    ;
 static const char arch_int_macro[] = "__aarch64__";
 #elif defined(FTL_ARCH_WASM)
 static const char arch_macros[] = R"(__WCHAR_MAX__ 0x7fffffff

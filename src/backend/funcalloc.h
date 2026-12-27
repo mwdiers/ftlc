@@ -840,6 +840,8 @@ class FuncAlloc {
         loc_.assign(intervals_.size(), no_loc);
         remat_.clear();
         from_def_list_.clear(), any_def_slot_ = false;
+        if constexpr (arch_info.arch == Arch::A64)
+            if (opt_ && !call_positions_.empty()) build_inst_of();
         set_save_costs(0);
         if (!opt_ && (n_spills_ = local_scan(intervals_, cfg, loc_)) >= 0) return t().finish_allocation();
         usize n0 = intervals_.size();
@@ -1031,16 +1033,35 @@ class FuncAlloc {
             iv.save_cost = -1;
             if (!iv.allowed) continue;
             f32 cost = 0;
+            bool crosses = false;
             i32 last_block = -1;
             for (const LiveRange& r : iv.ranges)
                 for (usize k = calls_upto(r.from), e = calls_upto(r.to); k < e; ++k) {
+                    crosses = true;
                     cost += call_freq_[k];
                     if (call_block_[k] != last_block) cost += call_freq_[k], last_block = call_block_[k];
                 }
             iv.save_cost = cost;
+            if constexpr (arch_info.arch == Arch::A64) {
+                i32 root = i32(v);
+                while (usize(root) >= inst_of_.size() && intervals_[root].parent >= 0) root = intervals_[root].parent;
+                if (usize(root) < inst_of_.size() && inst_of_[root] && is_vec_ty(inst_of_[root]->ty)) {
+                    if (crosses) iv.allowed &= ~(RegMask{0xFF} << (32 + 8));
+                    else iv.allowed |= (RegMask{0xFF} << (32 + 8));
+                }
+            }
         }
     }
 
+    // arm64 keeps some registers from some values: v28 can be a scratch register, and a call preserves only the low
+    // half of v8-v15. A promoted value can cross calls that its own interval does not.
+    bool may_hold(i32 v, i8 r, bool calls) const {
+        if constexpr (arch_info.arch == Arch::A64) {
+            if (!(intervals_[v].allowed >> r & 1)) return false;
+            if (calls && r >= 32 && inst_of_[v] && is_vec_ty(inst_of_[v]->ty)) return false;
+        }
+        return true;
+    }
     void promote_in_loops() {
         usize nb = f_.blocks.size(), n = usize(f_.next_id);
         block_segs_.clear();
@@ -1136,7 +1157,7 @@ class FuncAlloc {
             i32 chosen = -1;
             for (i8 r :
                  rf_->order[t().is_xmm_ty(ty_of[c.v]) ? RegisterFile::Float : RegisterFile::Int])
-                if (chosen < 0 && (rf_->preserved(r) ? (used_mask_ >> r & 1) != 0 : !calls) && fits(r)) chosen = r;
+                if (chosen < 0 && (rf_->preserved(r) ? (used_mask_ >> r & 1) != 0 : !calls) && may_hold(c.v, r, calls) && fits(r)) chosen = r;
             if (chosen < 0) continue;
             promoted_ |= RegMask{1} << chosen;
             for (usize l = 0; l < headers.size(); ++l)
@@ -1348,7 +1369,7 @@ class FuncAlloc {
                     chosen = r;
                 };
                 for (i8 r : rf_->order[vec ? RegisterFile::Float : RegisterFile::Int])
-                    if (rf_->preserved(r) ? (used_mask_ >> r & 1) != 0 : !calls) try_reg(r);
+                    if ((rf_->preserved(r) ? (used_mask_ >> r & 1) != 0 : !calls) && may_hold(c.v, r, calls)) try_reg(r);
                 if (chosen < 0) return false;
                 promoted_ |= RegMask{1} << chosen;
                 occupy(chosen, lo, hi);

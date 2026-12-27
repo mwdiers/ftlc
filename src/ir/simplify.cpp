@@ -336,6 +336,7 @@ u64 known_umax(const Inst* v, int depth) {
             return m ? u64(64 - __builtin_clzll(m)) : 0;
         }
         case Op::VToInt: {
+            if constexpr (!target_has_x86_vector_ops) return all;
             bool wide = v->ops[0]->ty == Ty::V256;
             switch (static_cast<VToIntKind>(v->imm)) {
                 case VToIntKind::MoveMaskB: return wide ? 0xFFFFFFFFu : 0xFFFFu;

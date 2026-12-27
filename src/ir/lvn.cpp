@@ -406,8 +406,12 @@ void local_value_numbering(const Module& m, Function& f) {
                     }
                 }
             }
+            bool local_vldn = i->op == Op::VMem && arch_info.arch == Arch::A64
+                && neon_form(i->imm) == NeonForm::Unary && !i->ops.empty() && i->ops[0]->op == Op::Alloca;
             bool writes = i->op == Op::Call ? !pure_call(i) && !readonly_call(i)
-                                            : i->op == Op::Syscall || (i->op == Op::VMem && !is_prefetch(i));
+                                            : i->op == Op::Syscall || (i->op == Op::VMem && !is_prefetch(i) && !local_vldn);
+            if (local_vldn)
+                if (i32 c = ai.class_of(i->ops[0]); c != AliasInfo::unknown_class) local(c);
             if (writes && grows_call(i)) writes_mem[sb] |= 4, write_types[sb] |= 1u << TbaaHdr;
             else if (writes) writes_mem[sb] |= 5;
             if (writes && i->op == Op::Call) ai.for_each_passed_class(i, local);
@@ -1072,6 +1076,11 @@ void local_value_numbering(const Module& m, Function& f) {
                 case Op::Syscall:
                 case Op::VMem:
                     if (is_prefetch(i)) continue;
+                    if (i->op == Op::VMem && arch_info.arch == Arch::A64
+                        && neon_form(i->imm) == NeonForm::Unary && !i->ops.empty() && i->ops[0]->op == Op::Alloca) {
+                        if (i32 c = ai.class_of(i->ops[0]); c != AliasInfo::unknown_class) bump_class(c);
+                        continue;
+                    }
                     call_ver = next++;
                     run_base = nullptr;
                     bump_typed(tv.epoch, grows_call(i) ? u8{TbaaHdr} : u8{TbaaAny});
