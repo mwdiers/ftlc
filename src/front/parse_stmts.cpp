@@ -1061,7 +1061,7 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
             }
         } else if (gpr && whole && size <= 8) {
             x.kind = 'r';
-        } else if (fp && (!ty->is_aggregate() || is_vec(Types::unqual(ty)))) {
+        } else if (fp && (!ty->is_aggregate() || is_vec(Types::unqual(ty)) || is_intrinsic(Types::unqual(ty)))) {
             x.kind = 'x';
         } else if (mem) {
             x.kind = 'm';
