@@ -60,6 +60,20 @@ u32 dbl_of(Ty t) { return t == Ty::F64 ? 1 : 0; }
 u32 log2_size(Ty t) { return u32(std::countr_zero(ty_size(t))); }
 i32 next_arg(bool fp, u32 (&n)[3]) { return n[fp] < 8 ? i32(n[fp]++) : -1 - i32(n[2]++); }
 
+// Where the arguments beyond the registers lie: 8 bytes each, or packed by size as Apple's C ABI has them.
+struct StackArgs {
+    const Function& f;
+    u64 off = 0;
+    struct Slot { u32 log2 = 3; bool sign = false; i64 at = 0; };
+    Slot next(usize k) {
+        u32 b = f.platform_args() && k < f.arg_bytes.size() ? f.arg_bytes[k] : 8, n = b & 0x7F;
+        off = (off + n - 1) & ~u64(n - 1);
+        Slot s{u32(std::countr_zero(n)), (b & 0x80) != 0, i64(off)};
+        off += n;
+        return s;
+    }
+};
+
 const RegisterFile& a64_register_file() {
     static const RegisterFile rf = [] {
         RegisterFile f;
@@ -310,7 +324,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         const Inst* r = v[--k];
         while (k > 0 && v[k - 1]->dead) --k;
         if (!k || v[k - 1] != c || !(r->ops.empty() || (r->ops.size() == 1 && r->ops[0] == c))) return false;
-        if (target_os_macos && c->callee && c->callee->undefined && c->ty == Ty::I32) return false;
+        if (c->callee && dirty_result(c)) return false;
         u32 n[3] = {};
         for (const Inst* o : c->ops) next_arg(is_fp(o->ty), n);
         return n[2] == 0;
@@ -1605,7 +1619,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         save_before_call(i);
         Vec<PMove> moves;
         u32 n[3] = {};
-        for (Inst* o : i->ops) {
+        StackArgs stack{*i->callee};
+        for (usize k = 0; k < i->ops.size(); ++k) {
+            Inst* o = i->ops[k];
             bool fp = is_fp(o->ty);
             i32 r = next_arg(fp, n);
             if (r >= 0) {
@@ -1613,12 +1629,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 continue;
             }
             i32 l = loc_of(o);
-            if (l >= V) mem_access(3, 0, true, u32(l - V), SP, 8 * (-1 - r));
-            else mem_access(3, 0, false, R(o, S0), SP, 8 * (-1 - r));
+            StackArgs::Slot s = stack.next(k);
+            if (l >= V) mem_access(s.log2, 0, true, u32(l - V), SP, s.at);
+            else mem_access(s.log2, 0, false, R(o, S0), SP, s.at);
         }
         parallel(moves);
         Inst* r = next_inst(i);
-        bool host_int = target_os_macos && i->callee->undefined && i->ty == Ty::I32;
+        bool host_int = dirty_result(i);
         if (tail_call(i)) {
             epilogue(false);
             out_.calls.push_back({u32(a_.pos()), i->callee});
@@ -2041,25 +2058,35 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
 
+    // A 32-bit result from code that is not FTLC's: its upper half is undefined.
+    static bool dirty_result(const Inst* call) {
+        return call->ty == Ty::I32 && ((target_os_macos && call->callee->undefined) || call->callee->naked_asm);
+    }
+
     void entry_moves() {
         Vec<Inst*> args(f_.params.size(), nullptr);
         for (Inst* i : f_.blocks[0]->insts)
             if (i->op == Op::Arg && !i->dead && usize(i->imm) < args.size() && live(i)) args[i->imm] = i;
         Vec<PMove> moves;
-        Vec<Pair<Inst*, i32>> stack;
+        Vec<Pair<Inst*, StackArgs::Slot>> stack;
+        StackArgs layout{f_};
         u32 n[3] = {};
         for (usize k = 0; k < f_.params.size(); ++k) {
             bool fp = is_fp(f_.params[k]);
             i32 r = next_arg(fp, n);
+            StackArgs::Slot s;
+            if (r < 0) s = layout.next(k);
             if (!args[k]) continue;
+            // the C ABI leaves the upper half of a 32-bit argument undefined, FTLC's own calls clear it
+            if (r >= 0 && f_.asm_called && f_.params[k] == Ty::I32) a_.ins(mov_reg(0, u32(r), u32(r)));
             if (r >= 0) moves.push_back({loc_[args[k]->id], fp ? V + r : r, args[k]});
-            else stack.push_back({args[k], -1 - r});
+            else stack.push_back({args[k], s});
         }
         parallel(moves);
-        for (auto [arg, k] : stack) {
+        for (auto [arg, s] : stack) {
             i32 l = loc_[arg->id];
             u32 r = l >= V ? u32(l - V) : l >= 0 ? u32(l) : S0;
-            mem_access(3, 1, l >= V, r, FP, i64(upper_) + 8 * k);
+            mem_access(s.log2, s.sign && l < V ? 3 : 1, l >= V, r, FP, i64(upper_) + s.at);
             if (l < 0) mem_access(3, 0, false, S0, SP, slot_off(l));
         }
     }

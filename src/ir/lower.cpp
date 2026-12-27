@@ -673,6 +673,13 @@ class Lowerer {
         irf->ret_ty = f->ty->base->is_aggregate() ? Ty::None : abi_ty(f->ty->base);
         irf->ret_bool = f->ty->base->kind == TypeKind::Bool;
         for (Type* p : f->ty->params) irf->params.push_back(abi_ty(p));
+        if constexpr (target_os_macos && arch_info.arch == Arch::A64)
+            if (f->ty->params.size() > 8)
+                for (Type* p : f->ty->params) {
+                    bool small = p->is_scalar() && (p->size == 1 || p->size == 2 || p->size == 4);
+                    bool sign = small && p->size < 4 && p->is_integer() && !p->is_unsigned();
+                    irf->arg_bytes.push_back(u8((small ? p->size : 8) | (sign ? 0x80 : 0)));
+                }
         if (f->body && f->ty->base->is_aggregate() && !f->ty->params.empty()
             && f->ty->params[0]->kind == TypeKind::Ptr) {
             irf->reg_ret = target_is_x64 && (f->attrs & FnAttr::Naked) ? sysv_ret_pieces(f->ty->base, irf->ret_pieces)
@@ -3183,6 +3190,8 @@ class Lowerer {
                             fixes.push_back({fn, r.addend, r.at, r.var ? r.var->id : -1, r.kind});
                         }
                         Guard lock(sh_.mu);
+                        for (const AsmFix& x : fixes)
+                            if (x.fn) x.fn->asm_called = true;
                         auto& all = sh_.mod.asm_fixes;
                         if (!all) all = std::make_unique<decltype(sh_.mod.asm_fixes)::element_type>();
                         (*all)[f_] = std::move(fixes);
