@@ -60,16 +60,18 @@ u32 dbl_of(Ty t) { return t == Ty::F64 ? 1 : 0; }
 u32 log2_size(Ty t) { return u32(std::countr_zero(ty_size(t))); }
 i32 next_arg(bool fp, u32 (&n)[3]) { return n[fp] < 8 ? i32(n[fp]++) : -1 - i32(n[2]++); }
 
-// Where the arguments beyond the registers lie: 8 bytes each, or packed by size as Apple's C ABI has them.
+// Where the arguments beyond the registers lie: 8 bytes each, or packed by size as Apple's C ABI has them. Elsewhere
+// only the bytes of the argument's own type are defined.
 struct StackArgs {
     const Function& f;
     u64 off = 0;
     struct Slot { u32 log2 = 3; bool sign = false; i64 at = 0; };
     Slot next(usize k) {
         u32 b = f.platform_args() && k < f.arg_bytes.size() ? f.arg_bytes[k] : 8, n = b & 0x7F;
-        off = (off + n - 1) & ~u64(n - 1);
+        u32 room = target_os_macos ? n : 8;
+        off = (off + room - 1) & ~u64(room - 1);
         Slot s{u32(std::countr_zero(n)), (b & 0x80) != 0, i64(off)};
-        off += n;
+        off += room;
         return s;
     }
 };
@@ -1913,6 +1915,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
             i32 l = loc_of(o);
             StackArgs::Slot s = stack.next(k);
+            if (!target_os_macos) s.log2 = 3;
             if (l >= V) mem_access(s.log2, 0, true, u32(l - V), SP, s.at);
             else mem_access(s.log2, 0, false, R(o, S0), SP, s.at);
         }
@@ -2563,8 +2566,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
             StackArgs::Slot s;
             if (r < 0) s = layout.next(k);
             if (!args[k]) continue;
-            // the C ABI leaves the upper half of a 32-bit argument undefined, FTLC's own calls clear it
-            if (r >= 0 && f_.asm_called && f_.params[k] == Ty::I32) a_.ins(mov_reg(0, u32(r), u32(r)));
+            // the C ABI leaves the upper half of a 32-bit argument undefined, FTLC's own calls clear it; except on
+            // macOS, a narrower argument is not extended either
+            if (r >= 0 && f_.asm_called && f_.params[k] == Ty::I32) {
+                u32 b = !target_os_macos && k < f_.arg_bytes.size() ? f_.arg_bytes[k] : 4;
+                if (b & 3) a_.ins((b & 0x80 ? 0x13000000 : 0x53000000) | (b & 1 ? 7 : 15) << 10 | u32(r) << 5 | u32(r));
+                else a_.ins(mov_reg(0, u32(r), u32(r)));
+            }
             if (r >= 0) moves.push_back({loc_[args[k]->id], fp ? V + r : r, args[k]});
             else stack.push_back({args[k], s});
         }

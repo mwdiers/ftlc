@@ -500,7 +500,7 @@ struct Function {
     bool constant_p = false;
     bool naked_asm = false;
     bool asm_called = false;
-    Vec<u8> arg_bytes; // Apple arm64, more than 8 parameters: each one's size in C, | 0x80 when narrow and signed
+    Vec<u8> arg_bytes; // arm64: each parameter's size in C, | 0x80 when narrow and signed
     // Code FTLC did not generate is on the other side of the call: arguments follow the platform's C ABI.
     [[nodiscard]] bool platform_args() const { return naked_asm || undefined || asm_called; }
     u8 lowered_scan = 0;
