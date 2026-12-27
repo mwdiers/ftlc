@@ -1639,6 +1639,25 @@ String a64_plain_immediates(StringView text) {
     for (usize k = 0, quote = 0, begins = 1; k < text.size(); ++k) {
         char c = text[k];
         if (c == '"' && (!k || text[k - 1] != '\\')) quote ^= 1;
+        if (!quote && c == '\'' && k + 1 < text.size()) { // a character, which may be a quote or a slash
+            usize n = text[k + 1] == '\\' ? 3 : 2;
+            n += k + n < text.size() && text[k + n] == '\'';
+            out += text.substr(k, n);
+            k += n - 1, begins = 0;
+            continue;
+        }
+        if (!quote && text.substr(k, 2) == "//") {
+            while (k + 1 < text.size() && text[k + 1] != '\n') ++k;
+            continue;
+        }
+        if (!quote && text.substr(k, 2) == "/*") {
+            usize e = min(text.find("*/", k + 2), text.size());
+            out += ' ';
+            for (char x : text.substr(k, e - k))
+                if (x == '\n') out += x, begins = 1;
+            k = e + 1;
+            continue;
+        }
         if (target_os_macos && !quote && c == '%' && text.substr(k, 2) == "%%") c = ';', ++k;
         else if (target_os_macos && !quote && c == ';') c = '#', begins = 1;
         if (!quote && c == '#' && begins) {
