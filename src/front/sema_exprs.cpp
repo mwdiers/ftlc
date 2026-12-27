@@ -275,6 +275,15 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
+    // A lane or immediate of <arm_neon.h>: an error in unused functions too, which are not lowered.
+    if (static const u32 vnimm = interner().intern("__builtin_ftl_vnimm"); f->name == vnimm && !in_pattern_ && !unevaluated()) {
+        i64 v, lo, hi;
+        if (!constant_int(args[0], &v) && !const_eval(args[0], &v))
+            fatal(args[0]->loc, "a lane or immediate argument of a NEON intrinsic must be an integer constant");
+        if (constant_int(args[1], &lo) && constant_int(args[2], &hi) && (v < lo || v > hi))
+            fatal(args[0]->loc, "argument value {} is outside the valid range [{}, {}]", v, lo, hi);
+        args[0] = int_lit(v, args[0]->ty, args[0]->loc);
+    }
     if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {
         note_exc_first();
