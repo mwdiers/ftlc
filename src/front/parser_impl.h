@@ -3134,6 +3134,23 @@ class Parser {
         Expr* e;
         String name;
     };
+    struct AsmReg { // an operand and where the code of the statement has it
+        AsmOperand* o;
+        bool out, in;
+        char kind = 0;
+        int reg = -1;
+        int match = -1;
+        i64 imm = 0;
+        usize slot = 0;
+        String cc{};
+        bool abcd = false;
+        bool raw = false, zero = false; // arm64: the bytes of a float or structure in an x register; a "Z" constant
+        int top = 32;                   // arm64: only vector registers below this one
+    };
+    Stmt* asm_run(Vec<AsmReg>& ops, bool direct, usize nslots, usize goto_slot, String code, bool dual,
+                  const Vec<u32>& labels, SrcLoc loc);
+    Stmt* asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOperand>& ins, const Vec<String>& clobbers,
+                       const Vec<u32>& labels, SrcLoc loc);
     Stmt* asm_bit_idiom(const String& t, const Vec<AsmOperand>& outs, const Vec<AsmOperand>& ins,
                         const Vec<String>& clobbers, SrcLoc loc);
     struct AsmFile {

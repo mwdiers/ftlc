@@ -13,6 +13,10 @@ String assemble_a64(StringView text, String& out, Vec<AsmSymRef>* ext = nullptr,
 constexpr usize a64_by_id_stub_size = 28;
 String a64_call_by_id(usize ids);
 // `#` starts a comment only at the start of a statement; elsewhere it marks an immediate and is dropped.
+// Apple's assembler takes `;` for the start of a comment and `%%` for what `;` is elsewhere, a separator.
 String a64_plain_immediates(StringView text);
+// The number of a register named x3, w3, lr, v3, d3, ... (sp: 31), and whether it is a vector register.
+bool a64_register(StringView name, int& num, int& fp);
+bool a64_logical_immediate(u64 v, bool is64);
 
 }

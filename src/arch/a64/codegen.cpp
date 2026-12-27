@@ -1682,6 +1682,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::Trap: a_.ins(brk0() | 1000u << 5); break;
             case AsmOp::Isb: a_.ins(0xD5033FDFu); break;
             case AsmOp::Nop: a_.ins(nop()); break;
+            case AsmOp::Blob:
+                for (char c : mod_.strings[arg]) a_.code.push_back(u8(c));
+                break;
             case AsmOp::Mfence:
             case AsmOp::Barrier: a_.ins(dmb_ish()); break;
             case AsmOp::FrameAddr: a_.ins(mov_sp(X0, FP)); break;
