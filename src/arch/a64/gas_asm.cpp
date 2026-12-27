@@ -1639,6 +1639,8 @@ String a64_plain_immediates(StringView text) {
     for (usize k = 0, quote = 0, begins = 1; k < text.size(); ++k) {
         char c = text[k];
         if (c == '"' && (!k || text[k - 1] != '\\')) quote ^= 1;
+        if (target_os_macos && !quote && c == '%' && text.substr(k, 2) == "%%") c = ';', ++k;
+        else if (target_os_macos && !quote && c == ';') c = '#', begins = 1;
         if (!quote && c == '#' && begins) {
             while (k < text.size() && text[k] != '\n') ++k;
             if (k < text.size()) out += '\n';
@@ -1650,6 +1652,21 @@ String a64_plain_immediates(StringView text) {
     }
     return out;
 }
+
+bool a64_register(StringView name, int& num, int& fp) {
+    fp = 0;
+    if (name == "sp" || name == "wsp") return num = 31, true;
+    if (name == "fp" || name == "lr") return num = name == "fp" ? 29 : 30, true;
+    if (name.size() < 2 || name.size() > 3 || !StringView("xwrvqdshbz").contains(name[0])) return false;
+    num = 0, fp = !StringView("xwr").contains(name[0]);
+    for (char c : name.substr(1)) {
+        if (c < '0' || c > '9') return false;
+        num = num * 10 + (c - '0');
+    }
+    return num < (fp ? 32 : 31) && (name[1] != '0' || name.size() == 2);
+}
+
+bool a64_logical_immediate(u64 v, bool is64) { return A64::bitmask_imm(v, is64) >= 0; }
 
 // For each register that a call may use, a stub: an address goes on unchanged, an id (below 65536) goes to its entry in
 // the table at the end, where the caller puts a branch to the function. Only x16 and x17 change, as for a linker's stub, and
