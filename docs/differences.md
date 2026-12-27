@@ -37,6 +37,7 @@ does not support gives one error (the few noted below throw at run time instead)
 - A function pointer holds a small number, not a code address. Assembly that calls through one, or puts one on a
   new stack as a return address (hand-written fiber switches), crashes. Call the function by name from a
   file-scope `asm` block (`call f`, `jmp f`); an `asm` statement inside a function cannot name it yet.
+  On arm64, `br` and `blr` in assembly take these numbers too (but not `blr x30` or `blraa`).
 - Machine code made at run time (a JIT) is callable through a cast pointer with up to 5 integer and 8
   floating-point arguments and a word-sized or `void` result, not variadic.
 

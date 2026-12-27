@@ -982,6 +982,35 @@ void Parser::define_asm_functions() {
     }
 }
 
+// Assembly calls through registers that may hold the id of a C function. One stub for each register passes an address on
+// and turns an id into a jump to its function, by a table of branches.
+void Parser::define_asm_calls_by_id() {
+    if (!asm_by_id_) return;
+    auto scalar = [](const Type* p) { return p->kind <= TypeKind::Ptr || (p->kind == TypeKind::Ref && !p->copy_in); };
+    Vec<Func*> targets;
+    for (usize k = 0; k < func_by_id_.size(); ++k) { // may grow: a function used here may take addresses
+        Func* f = func_by_id_[k];
+        bool fits = !f->ty->variadic && !(f->cls && !f->is_static) && scalar(f->ty->base)
+            && std::ranges::all_of(f->ty->params, scalar);
+        if (fits) use(f);
+        targets.push_back(fits ? f : nullptr);
+        if (k + 1 == func_by_id_.size()) drain_lazy();
+    }
+    String code = a64_call_by_id(usize(first_func_id) + targets.size());
+    usize table = code.size() - 4 * targets.size();
+    Vec<Program::AsmRef> refs;
+    for (usize k = 0; k < targets.size(); ++k) {
+        Func* f = targets[k];
+        while (f && f->link) f = f->link;
+        if (!f || !f->body) continue;
+        code.replace(table + 4 * k, 4, StringView("\0\0\0\x14", 4));
+        refs.push_back({f, nullptr, 0, u32(table + 4 * k), 'j'});
+    }
+    lx_.strings.push_back(std::move(code));
+    prog_.asm_refs[i64(lx_.strings.size() - 1)] = std::move(refs);
+    asm_by_id_->body = asm_defined_body(asm_by_id_, lx_.strings.size() - 1);
+}
+
 void Parser::resolve_asm_symbols(AsmFile& af) {
     struct Target {
         Func* fn = nullptr;
@@ -1058,6 +1087,17 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
                 continue;
             }
             if (r.line < af.lines.size()) where = SrcLoc{af.lines[r.line], 1};
+            if (r.kind == 'i') { // arm64: a call through a register
+                if (!asm_by_id_) {
+                    asm_by_id_ = arena().make<Func>();
+                    asm_by_id_->name = interner().intern("__ftl_asm_call_by_id");
+                    asm_by_id_->ty = func(void_type, {}, false);
+                    asm_by_id_->loc = where;
+                    prog_.funcs.push_back(asm_by_id_);
+                }
+                refs.push_back({asm_by_id_, nullptr, r.addend * i64(a64_by_id_stub_size), r.at, 'j'});
+                continue;
+            }
             if (r.name.empty()) { // arm64: the page address of a label in this code
                 refs.push_back({af.host, nullptr, r.addend, r.at, r.kind});
                 continue;

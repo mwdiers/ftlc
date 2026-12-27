@@ -475,6 +475,10 @@ struct A64Gas {
         if (name == "ret" && o.empty()) return ins(0xD65F03C0u), true;
         if (int k = find(name, {"br", "blr", "ret"}); k >= 0) {
             if (!is({K::Gpr}) || !o[0].x || o[0].sp) return bad(), true;
+            if (k < 2 && ext && o[0].reg < 30) { // C function pointers are ids: a64_call_by_id tells them from addresses
+                ext->push_back({"", o[0].reg, u32(out.size()), u32(stmt_no), 'i'});
+                return ins(k ? 0x94000000u : 0x14000000u), true;
+            }
             return ins(0xD61F0000u | u32(k) << 21 | o[0].reg << 5), true;
         }
         if (name == "b" || name == "bl") {
@@ -1454,6 +1458,27 @@ String a64_plain_immediates(StringView text) {
         else if (c != ' ' && c != '\t') begins = 0;
         if (quote || c != '#') out += c;
     }
+    return out;
+}
+
+// For each register that a call may use, a stub: an address goes on unchanged, an id (below 65536) goes to its entry in
+// the table at the end, where the caller puts a branch to the function. Only x16 and x17 change, as for a linker's stub, and
+// nothing for an address in a macOS image (bit 32 is set in those), so that jumps inside a function are safe.
+String a64_call_by_id(usize ids) {
+    String out;
+    auto ins = [&](u32 w) { for (int k = 0; k < 4; ++k) out += char(w >> (8 * k)); };
+    for (u32 r = 0; r < 30; ++r) {
+        u32 t = r == 16 ? 17 : 16;
+        i64 table = i64(30 * a64_by_id_stub_size) - i64(out.size() + 12);
+        ins(0x37000000u | 1u << 31 | 0u << 19 | 6 << 5 | r);                        // tbnz xr, #32, 1f
+        ins(0xD350FC00u | r << 5 | t);                                              // lsr  t, xr, #16
+        ins(0xB5000000u | 4 << 5 | t);                                              // cbnz t, 1f
+        ins(0x10000000u | u32(table & 3) << 29 | (u32(table >> 2) & 0x7FFFF) << 5 | t); // adr t, table
+        ins(0x8B000800u | r << 16 | t << 5 | t);                                    // add  t, t, xr, lsl #2
+        ins(0xD61F0000u | t << 5);                                                  // br   t
+        ins(0xD61F0000u | r << 5);                                                  // 1: br xr
+    }
+    for (usize k = 0; k < ids; ++k) ins(0xD4200000u);                               // brk: no function that asm can call
     return out;
 }
 

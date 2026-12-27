@@ -228,6 +228,7 @@ Program Parser::run() {
         list = std::move(order);
     }
     drain_lazy();
+    define_asm_calls_by_id();
     finish_gates();
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();

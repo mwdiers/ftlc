@@ -3170,6 +3170,8 @@ class Parser {
         g->data.resize(max<usize>(g->data.size(), ty->size));
     }
     void define_asm_functions();
+    void define_asm_calls_by_id();
+    Func* asm_by_id_ = nullptr;
     u32 asm_label(u32 sym, SrcLoc loc) const {
         auto it = lx_.asm_labels.find(u64{sym} << 32 | loc.line);
         return it == lx_.asm_labels.end() || depth() != 0 || in_runtime() ? 0 : it->second;
