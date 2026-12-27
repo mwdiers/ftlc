@@ -767,6 +767,7 @@ struct Program {
         char kind;
     };
     UnorderedMap<i64, Vec<AsmRef>> asm_refs;
+    Vec<String> asm_defs, asm_undefs; // the code symbols that asm files define, and the names they need
     UnorderedMap<const Func*, u64> fn_nonnull;
     struct EnumRange {
         i64 lo, hi;
