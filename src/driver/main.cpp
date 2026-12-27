@@ -1891,6 +1891,7 @@ String asm_for_cpp(StringView s) {
         "elif", "elifdef", "elifndef", "else", "endif", "error", "warning", "line", "pragma", ""};
     String out;
     bool directive = false, comment = false;
+    usize joined = 0;
     for (StringView line : Ftl::split(s, '\n')) {
         StringView t = Ftl::asm_trim(line);
         if (!directive && !comment && t.starts_with('#')) {
@@ -1917,7 +1918,12 @@ String asm_for_cpp(StringView s) {
             if (k < line.size()) out += line[k];
         }
         directive = directive && line.ends_with('\\');
-        out += '\n';
+        // The preprocessor would put a continued statement back on its source lines: join it here.
+        if (!directive && !comment && !quote && line.ends_with('\\') && out.ends_with('\\')) {
+            out.back() = ' ', ++joined;
+            continue;
+        }
+        out.append(exchange(joined, 0) + 1, '\n');
     }
     return out;
 }
