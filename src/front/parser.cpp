@@ -1590,6 +1590,8 @@ void Parser::end_translation_unit() {
     tu_tags_.clear();
     tu_distinct_tags_.clear();
     tu_distinct_typedefs_.clear();
+    if (!cxx()) unit_defines_tag(0);
+    tu_unit_names_.clear(), tu_unit_names_built_ = false, c_meaning_.clear();
     tu_unit_defs_.clear();
     for (auto& e : tu_enums_) {
         auto [prev, fresh] = tu_prev_enums_.try_emplace(e.key, TuTag{e.t, e.pos});

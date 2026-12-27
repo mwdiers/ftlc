@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #pragma once
+#include <map>
 
 #include "arch/x64/att_asm.h"
 #include "front/hooks.h"
@@ -3027,6 +3028,7 @@ class Parser {
     UnorderedMap<u32, TuTag> tu_prev_tags_;
     UnorderedSet<u32> tu_distinct_tags_;
     UnorderedMap<u32, Type*> tu_prev_typedefs_;
+    UnorderedMap<u32, Type*> c_tag_at_;  // C: the struct whose body starts at a token
     UnorderedSet<u32> tu_distinct_typedefs_;
     UnorderedMap<u32, i64> tu_prev_consts_;
     usize tu_first_difference(usize a, usize b, bool to_semi = false) const;
@@ -3044,6 +3046,14 @@ class Parser {
     void skip_class_body();
     bool unit_defines_tag(u32 name);
     bool tu_unit_defines_same(u32 name, usize pos);
+    u32 c_typedef_name(usize i) const;
+    bool c_same_meaning(usize prev, usize now, bool to_semi);
+    // C: where each unit's tokens start, and where the units define each typedef or enumerator and each tag (ascending).
+    Vec<usize> c_unit_starts_;
+    UnorderedMap<u32, Vec<usize>> c_name_defs_, c_tag_defs_;
+    Vec<Pair<u32, usize>> tu_unit_names_;
+    bool tu_unit_names_built_ = false;
+    std::map<std::pair<usize, usize>, bool> c_meaning_;
     struct TuEnum {
         u32 key;
         Type* t;
@@ -4110,6 +4120,7 @@ class Parser {
     }
     Expr* decay_slow(Expr* e);
     static bool same_type(Type* a, Type* b);
+    static bool c_compatible_structs(const StructDef* a, const StructDef* b, const Type* ta, const Type* tb);
     static bool same_visible_params(const Func* f, Type* fty);
     bool iter_member(const Func* f);
     Expr* this_base_obj(Type* base, SrcLoc loc);
