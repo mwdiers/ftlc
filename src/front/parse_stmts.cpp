@@ -1259,11 +1259,29 @@ void Parser::define_asm_functions() {
 Func* Parser::asm_variadic_stub(Func* f, SrcLoc loc) {
     int ints = 0, floats = 0;
     for (const Type* p : f->ty->params) ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
-    if (ints > 7 || floats > 8)
+    if (!target_is_x64 && (ints > 7 || floats > 8))
         fatal(loc, "assembly: a call of variadic function '{}' with more than 7 fixed parameters", interner().name(f->name));
     String code;
     u32 call_at = 4;
-    if constexpr (asm_variadic_abi) {
+    if constexpr (asm_variadic_abi && target_is_x64) {
+        static constexpr const char* regs[] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
+        int copied = max(ints - 6, 0) + max(floats - 8, 0), frame = 320 + (copied + (ints >= 6) + 1) / 2 * 16;
+        String text = "pushq %rbp\nmovq %rsp, %rbp\nsubq $" + std::to_string(frame) + ", %rsp\n";
+        for (int k = 0; k < 6; ++k) text += String("movq ") + regs[k] + ", " + std::to_string(8 * k - 320) + "(%rbp)\n";
+        for (int k = 0; k < 8; ++k)
+            text += "movaps %xmm" + std::to_string(k) + ", " + std::to_string(16 * k - 256) + "(%rbp)\n";
+        u64 used = u64{1} << 63 | u64(min(ints, 6)) << 60 | u64(min(floats, 8)) << 56 | u64(copied & 0xFF0) << 44 | u64(copied & 15);
+        text += "leaq -320(%rbp), %rax\nmovabsq $" + std::to_string(i64(used)) + ", %r11\naddq %r11, %rax\n";
+        for (int k = 0; k < copied; ++k) // the fixed parameters on the stack
+            text += "movq " + std::to_string(16 + 8 * k) + "(%rbp), %r11\nmovq %r11, " + std::to_string(8 * k) + "(%rsp)\n";
+        text += "movq %rax, " + (ints < 6 ? String(regs[ints]) : std::to_string(8 * copied) + "(%rsp)") + "\n";
+        if (String err = assemble_att(text, code); !err.empty())
+            fatal(loc, "internal: the stub of a variadic function: {}", err);
+        call_at = u32(code.size()) + 1;
+        code += StringView("\xE8\0\0\0\0\xC9\xC3", 7); // call f; leave; ret
+        asm_lists_made_ = true;
+        ld_used_ |= x87_long_double; // printf may get one
+    } else if constexpr (asm_variadic_abi) {
         String text = "stp x29, x30, [sp, -384]!\nmov x29, sp\n";
         for (int k = 0; k < 8; k += 2) {
             String k0 = std::to_string(k), k1 = std::to_string(k + 1);
@@ -1383,7 +1401,8 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
             fatal(where, "assembly: FTLC does not support the absolute address of code label '{}' of another file "
                   "(FTLC places each function itself)", name);
         if (t.var && kind == 'j') fatal(where, "assembly: a jump or call to data '{}'", name);
-        if (t.c_fn && t.fn->ty->variadic && !(arch_info.arch == Arch::A64 && (target_os_macos || target_os_linux)))
+        if (t.c_fn && t.fn->ty->variadic && !asm_variadic_abi
+            && !(arch_info.arch == Arch::A64 && target_os_macos))
             fatal(where, "assembly: a call of variadic function '{}' (FTLC passes the extra arguments its own way, "
                   "not in SysV's registers)", name);
         auto scalar = [](const Type* p) {
