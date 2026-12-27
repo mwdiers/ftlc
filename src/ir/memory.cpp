@@ -2071,6 +2071,31 @@ static constexpr i64 lane_blend(bool ymm) {
     return (ymm ? vpblendd : 0x0E | 2 << vop_map_shift) | vop_has_imm;
 }
 
+// A 64-bit integer load that is only moved to vector registers, as from copying a struct of 8-byte vectors.
+bool vector_word_loads(Function& f) {
+    if (arch_info.arch != Arch::A64) return false;
+    auto word = [](const Inst* i) { return i->op == Op::Load && i->ty == Ty::I64 && i->mem == Ty::I64; };
+    auto moves = [&](const Inst* u) { return u->op == Op::Bitcast && (u->ty == Ty::F64 || u->ty == Ty::V128) && word(u->ops[0]); };
+    Vec<u8> state(usize(f.next_id), 0);  // 1: moved to a vector register, 2: used in another way
+    bool any = false;
+    for (const Inst* i : insts_of(f)) {
+        if (moves(i)) {
+            state[i->ops[0]->id] |= 1, any = true;
+        } else {
+            for (const Inst* o : i->ops) state[o->id] |= 2;
+        }
+    }
+    if (!any) return false;
+    Replacer rep(f);
+    any = false;
+    for (Inst* i : insts_of(f))
+        if (moves(i) && i->ty == Ty::F64 && state[i->ops[0]->id] == 1) rep.set(i, i->ops[0]), any = true;
+    if (any) rep.apply(f, true);
+    for (Inst* i : insts_of(f))
+        if (usize(i->id) < state.size() && word(i) && state[i->id] == 1) i->ty = i->mem = Ty::F64;
+    return true;
+}
+
 bool vector_lane_accesses(const Module& m, Function& f) {
     bool a64 = arch_info.arch == Arch::A64;
     if (!target_has_x86_vector_ops && !a64) return false;
