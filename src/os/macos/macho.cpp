@@ -150,8 +150,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     Vec<Import> imports;
     UnorderedMap<const Function*, usize> import_index;
     for (const Reloc& r : img.relocs) {
-        if (r.kind != RelocKind::A64Call26) live(r.is_string, r.index);
-        else if (auto it = m.host_imports.find(r.func); r.func->text_pos < 0
+        if (r.kind != RelocKind::A64Call26) {
+            if (!r.func) live(r.is_string, r.index);
+        } else if (auto it = m.host_imports.find(r.func); r.func->text_pos < 0
                  && (it != m.host_imports.end() || target_host_function(r.func->name))
                  && import_index.try_emplace(r.func, imports.size()).second) {
             if (it == m.host_imports.end()) {
@@ -276,14 +277,14 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     for (const Reloc& r : img.relocs) {
         u8* at = img.code + r.at;
         u64 pc = text_addr + r.at;
-        u64 addr = r.kind == RelocKind::A64Call26
-            ? 0
+        u64 addr = r.kind == RelocKind::A64Call26 ? 0
+            : r.func ? text_addr + u64(r.func->text_pos + r.addend)
             : (r.is_string ? str_addr : glob_addr)[r.index] + u64(r.addend);
         switch (r.kind) {
             case RelocKind::A64Call26: {
                 auto it = import_index.find(r.func);
                 if (it != import_index.end()) addr = stubs + it->second * stub_size;
-                else if (r.func->text_pos >= 0) addr = text_addr + u64(r.func->text_pos);
+                else if (r.func->text_pos >= 0) addr = text_addr + u64(r.func->text_pos) + u64(r.addend);
                 else if (r.func->undefined) break;
                 else fatal("internal: call to unemitted function '{}'", r.func->name);
                 i64 off = i64(addr - pc);

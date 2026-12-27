@@ -1260,7 +1260,7 @@ Options parse_args(int argc, char** argv) {
         usize slash = in.rfind('/');
         StringView base = slash == StringView::npos ? in : in.substr(slash + 1);
         bool by_ext = o.input_langs[k] == Options::Lang::ByExtension;
-        if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
+        if (!Ftl::target_is_x64 && Ftl::arch_info.arch != Ftl::Arch::A64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
@@ -1910,7 +1910,7 @@ String asm_for_cpp(StringView s) {
             else if (c == '/' && k + 1 < line.size() && (line[k + 1] == '/' || line[k + 1] == '*')) {
                 if (line[k + 1] == '/') k = line.size();
                 else comment = true, out += c, c = line[++k];
-            } else if (c == '#' && !directive) break;
+            } else if (c == '#' && !directive && Ftl::arch_info.arch != Ftl::Arch::A64) break;
             else if (c == '$') {
                 out += "__FTL_DOLLAR__ ";
                 continue;

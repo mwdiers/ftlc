@@ -4,6 +4,7 @@
 #pragma once
 
 #include "arch/x64/att_asm.h"
+#include "arch/a64/gas_asm.h"
 #include "front/hooks.h"
 #include "front/conversion_sequence.h"
 #include "front/parser.h"

@@ -972,10 +972,12 @@ void Parser::define_asm_functions() {
                             n);
                     break;
                 }
-        lx_.strings.emplace_back("\xE9\0\0\0\0", 5);
+        constexpr bool a64 = arch_info.arch == Arch::A64;
+        if constexpr (a64) lx_.strings.emplace_back("\0\0\0\x14", 4);
+        else lx_.strings.emplace_back("\xE9\0\0\0\0", 5);
         usize s = lx_.strings.size() - 1;
         prog_.asm_refs[i64(s)].push_back(
-            {asm_files_[it->second.first].host, nullptr, i64(it->second.second), 1, 'j'});
+            {asm_files_[it->second.first].host, nullptr, i64(it->second.second), a64 ? 0u : 1u, 'j'});
         f->body = asm_defined_body(f, s);
     }
 }
@@ -1054,6 +1056,10 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
                 continue;
             }
             if (r.line < af.lines.size()) where = SrcLoc{af.lines[r.line], 1};
+            if (r.name.empty()) { // arm64: the page address of a label in this code
+                refs.push_back({af.host, nullptr, r.addend, r.at, r.kind});
+                continue;
+            }
             Target t = target(r.name);
             if (t.missing) continue;
             check(t, r.kind, r.name);

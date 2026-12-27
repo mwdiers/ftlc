@@ -44,6 +44,8 @@ void mov_addr(A64Asm& a, Vec<DataFix>& fixes, u32 r, i32 index, bool is_string, 
 struct CallFix {
     u32 at;
     Function* target;
+    i64 addend = 0;
+    RelocKind kind = RelocKind::A64Call26;
 };
 struct FuncCode {
     A64Asm a;
@@ -2485,6 +2487,16 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized) {
         for (const Inst* i : insts_of(*f))
             if (is_asm(i, AsmOp::NakedBlob)) {
                 for (char c : m.strings[asm_arg(i)]) out.a.code.push_back(u8(c));
+                if (m.asm_fixes)
+                    if (auto it = m.asm_fixes->find(f); it != m.asm_fixes->end())
+                        for (const AsmFix& x : it->second) {
+                            RelocKind page = x.kind == 'P' ? RelocKind::A64AdrPage21 : RelocKind::A64Lo12;
+                            if (x.fn && x.kind == 'j') out.calls.push_back({x.at, x.fn, x.addend});
+                            else if (x.fn && (x.kind == 'P' || x.kind == 'L')) out.calls.push_back({x.at, x.fn, x.addend, page});
+                            else if (x.global >= 0 && (x.kind == 'P' || x.kind == 'L'))
+                                out.data.push_back({x.at, x.global, x.addend, false, page});
+                            else fatal("internal: an arm64 asm reference of kind '%c'", x.kind);
+                        }
                 return;
             }
     FuncGen g(*f, m, out, optimized, false);
@@ -2583,7 +2595,7 @@ void Executable::write(const char* path) {
                                    d.is_string, index, d.addend});
         }
         for (const CallFix& c : calls)
-            link.relocs.push_back({u32(base + c.at), RelocKind::A64Call26, false, -1, 0, c.target});
+            link.relocs.push_back({u32(base + c.at), c.kind, false, -1, c.addend, c.target});
     };
     add(0, s_->entry.data, s_->entry.calls, nullptr);
     for (usize k = 0; k < m.funcs.size(); ++k) {

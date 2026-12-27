@@ -10,6 +10,11 @@ namespace Ftl {
 
 int asm_data_width(StringView d) {
     if (d == ".byte") return 1;
+    if constexpr (arch_info.arch == Arch::A64) {
+        if (d == ".hword") return 2;
+        if (d == ".word") return 4;
+        if (d == ".xword") return 8;
+    }
     if (d == ".word" || d == ".short" || d == ".value" || d == ".2byte") return 2;
     if (d == ".long" || d == ".int" || d == ".4byte") return 4;
     return d == ".quad" || d == ".8byte" ? 8 : 0;

@@ -153,6 +153,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             && r.kind != RelocKind::A64MovAbs32
             && r.kind != RelocKind::A64MovTpOff32 && r.kind != RelocKind::A64AdrPage21)
             continue;
+        if (r.kind == RelocKind::A64AdrPage21 && r.func) continue;
         if (r.is_string) str_live[r.index] = 1;
         else if (!glob_live[r.index]) {
             glob_live[r.index] = 1;
@@ -289,7 +290,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::A64Call26: {
                 if (r.func->text_pos < 0 && r.func->undefined) break;
                 if (r.func->text_pos < 0) fatal("internal: call to unemitted function '{}'", r.func->name);
-                i64 off = r.func->text_pos - i64(r.at);
+                i64 off = r.func->text_pos + r.addend - i64(r.at);
                 if (off >= (i64{1} << 27) || off < -(i64{1} << 27)) fatal("text too large for a64 branches");
                 patch_or(r.at, u32(off >> 2) & 0x3FFFFFF);
                 break;
@@ -306,7 +307,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::A64AdrPage21:
             case RelocKind::A64Lo12: {
                 if constexpr (arch_info.arch != Arch::A64) break;
-                u64 addr = glob_addr[r.index] + u64(r.addend);
+                u64 addr = r.func ? image_base + text_off + u64(r.func->text_pos + r.addend) : glob_addr[r.index] + u64(r.addend);
                 if (r.kind == RelocKind::A64AdrPage21) {
                     i64 pages = i64(addr >> 12) - i64((image_base + text_off + r.at) >> 12);
                     if (pages >= i64{1} << 20 || pages < -(i64{1} << 20)) fatal("data segment too far for adrp");

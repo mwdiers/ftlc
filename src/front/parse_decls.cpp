@@ -5055,6 +5055,7 @@ void Parser::file_scope_asm() {
         u32 n = loc.line;
         for (StringView l : asm_split(text, '\n')) diag_set_line_text(n++, String(l));
     }
+    if constexpr (arch_info.arch == Arch::A64) text = a64_plain_immediates(text);
     usize bad = 0;
     if (String expanded, err = asm_expand(text, expanded, &bad); err.empty()) text = std::move(expanded);
     else fatal(SrcLoc{by_line ? loc.line + u32(bad) : loc.line, 1}, "file-scope asm: {}", err);
@@ -5303,7 +5304,8 @@ void Parser::file_scope_asm() {
             set_section(Text);
             continue;
         }
-        if (dir == ".data" || dir == ".rodata" || dir == ".bss") {
+        if (dir == ".data" || dir == ".rodata" || dir == ".bss"
+            || (arch_info.arch == Arch::A64 && (dir == ".const_data" || dir == ".const"))) {
             set_section(Data);
             continue;
         }
@@ -5364,9 +5366,10 @@ void Parser::file_scope_asm() {
         if (aligning) {
             Vec<StringView> f = asm_split(arg, ',');
             u64 n = number(f[0]);
-            if (dir != ".p2align" && (n & (n - 1)))
+            bool log2 = dir == ".p2align" || (arch_info.arch == Arch::A64 && dir == ".align");
+            if (!log2 && (n & (n - 1)))
                 fatal(loc, "file-scope asm: alignment not a power of 2 in '{}'", line);
-            u32 a = dir == ".p2align" ? u32{1} << min<u64>(n, 12) : max<u32>(u32(n), 1);
+            u32 a = log2 ? u32{1} << min<u64>(n, 12) : max<u32>(u32(n), 1);
             if (name.empty() || !bytes.empty()) {
                 if (!name.empty()) {
                     u8 fill = f.size() > 1 && !trim(f[1]).empty() ? u8(number(f[1])) : 0;
@@ -5456,15 +5459,17 @@ void Parser::file_scope_asm() {
     flush();
     for (const String& l : unset_labels) text_line(l + ":");
     if (code_lines.empty()) return;
-    if constexpr (!target_is_x64)
+    constexpr bool a64 = arch_info.arch == Arch::A64;
+    if constexpr (!target_is_x64 && !a64)
         fatal(loc, "file-scope asm functions for target {} are not supported by FTLC yet", target_name());
     String out;
     Vec<Pair<String, usize>> labels;
     usize code_align = 1, failed = 0;
-    if (String err = assemble_att(code, out, &af.ext, &labels, &code_align, &failed); !err.empty())
+    if (String err = (a64 ? assemble_a64 : assemble_att)(code, out, &af.ext, &labels, &code_align, &failed); !err.empty())
         fatal(SrcLoc{code_lines[min(failed, code_lines.size() - 1)], 1},
               "cannot assemble this file-scope asm: {}", err);
-    out += "\x0F\x0B";
+    if constexpr (a64) out += StringView("\0\0\x20\xD4", 4);
+    else out += "\x0F\x0B";
     lx_.strings.push_back(std::move(out));
     af.code = lx_.strings.size() - 1;
     af.host = arena().make<Func>();
