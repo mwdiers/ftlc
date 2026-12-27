@@ -5043,6 +5043,43 @@ u32 Parser::declared_operator(usize p) const {
     return 0;
 }
 
+// macOS: the assembly name of C's `f` is `_f`. Gives the symbols that `text` exports under such names their C names.
+static void c_symbol_names(String& text) {
+    auto in_name = [](char c) { return std::isalnum(u8(c)) || c == '_' || c == '.' || c == '$'; };
+    UnorderedSet<String> exported;
+    for (StringView line : asm_split(text, '\n'))
+        for (StringView l : asm_split(line, ';')) { // an expanded macro stays on one line
+            l = asm_trim(l);
+            if (!l.starts_with(".globl ") && !l.starts_with(".global ") && !l.starts_with(".private_extern ")) continue;
+            for (StringView n : asm_split(l.substr(l.find(' ')), ','))
+                if (n = asm_trim(n); n.size() > 1 && n[0] == '_') exported.insert(String(n));
+        }
+    if (exported.empty()) return;
+    UnorderedSet<String> locals;
+    for (const String& n : exported)
+        for (usize at = 0, len = n.size() - 1; (at = text.find(n.substr(1) + ":", at)) != String::npos; at += len)
+            if (at == 0 || !in_name(text[at - 1])) locals.insert(n.substr(1));
+    String out;
+    bool first = true; // the next word is a statement's first: a label or an instruction
+    for (usize i = 0; i < text.size();) {
+        usize e = i;
+        while (e < text.size() && in_name(text[e])) ++e;
+        if (e == i) {
+            if (text[i] == '\n' || text[i] == ';' || text[i] == ':') first = true;
+            out += text[i++];
+            continue;
+        }
+        String word = text.substr(i, e - i);
+        bool label = e < text.size() && text[e] == ':';
+        if (exported.contains(word)) out += StringView(word).substr(1);
+        else if ((label || !first) && locals.contains(word)) out += word + ".asm"; // not C's symbol of that name
+        else out += word;
+        first = false;
+        i = e;
+    }
+    text = std::move(out);
+}
+
 void Parser::file_scope_asm() {
     SrcLoc loc = next().loc();
     expect(Tok::LParen);
@@ -5068,6 +5105,7 @@ void Parser::file_scope_asm() {
         else if (open == 1 && text[i] == '*' && text[i + 1] == '/') open = 0, text[i] = text[i + 1] = ' ', ++i;
         else if (open == 1 && text[i] != '\n') text[i] = ' ';
     }
+    if constexpr (target_os_macos) c_symbol_names(text);
     usize file = asm_files_.size();
     asm_files_.emplace_back().loc = loc;
     AsmFile& af = asm_files_.back();
@@ -5079,7 +5117,7 @@ void Parser::file_scope_asm() {
         for (StringView st : asm_split(l, ';')) {
             usize sp = (st = trim(st)).find_first_of(" \t");
             StringView d = st.substr(0, sp);
-            if (sp != StringView::npos && (d == ".globl" || d == ".global" || d == ".weak"))
+            if (sp != StringView::npos && (d == ".globl" || d == ".global" || d == ".weak" || d == ".private_extern"))
                 for (StringView n : asm_split(trim(st.substr(sp, st.find('#') - sp)), ','))
                     if (!trim(n).empty()) {
                         globals.emplace(trim(n));
@@ -5341,7 +5379,7 @@ void Parser::file_scope_asm() {
         }
         if (dir == ".ftl_assembly_file" || dir == ".global" || dir == ".globl" || dir == ".type" || dir == ".size"
             || dir == ".local" || dir == ".symver" || dir.starts_with(".cfi_") || dir == ".file" || dir == ".loc"
-            || dir == ".ident" || dir == ".hidden" || dir == ".internal" || dir == ".protected" || dir == ".weak"
+            || dir == ".ident" || dir == ".hidden" || dir == ".private_extern" || dir == ".internal" || dir == ".protected" || dir == ".weak"
             || dir == ".extern" || dir == ".att_syntax" || dir == ".code64" || sec == Skip) {
             continue;
         }

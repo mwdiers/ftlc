@@ -1009,10 +1009,12 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
     };
     auto target = [&](const String& name) {
         Target t;
-        if (find_symbol(name, t)) {}
+        bool c_name = target_os_macos && name.size() > 1 && name[0] == '_'; // macOS: `_f` is C's `f`
+        if (find_symbol(name, t) || (c_name && find_symbol(name.substr(1), t))) {}
         else if (parse_setup.main_optional) {
             t.missing = true;
             prog_.asm_undefs.push_back(name);
+            if (c_name) prog_.asm_undefs.push_back(name.substr(1));
         } else fatal(where, "assembly: '{}' is not defined: include its header in one of the C files", name);
         if (t.var && t.var->undefined && !t.var->has_init && !t.var->weak_undef && !parse_setup.main_optional)
             fatal(where, "assembly: '{}' is declared but never defined", name);
