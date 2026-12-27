@@ -1,6 +1,7 @@
 // MIT License, see LICENSE
 
 #include "arch/a64/gas_asm.h"
+#include "arch/a64/sve_table.h"
 #include "arch/a64/sys_names.h"
 #include "arch/a64/a64_asm.h"
 
@@ -1217,6 +1218,8 @@ struct A64Gas {
             String n = lower(o[0].text);
             if (const Enc* e = lookup(fields, n); e && o[1].kind == K::Imm)
                 return u64(o[1].imm) <= 15 ? ins(e->bits | u32(o[1].imm) << 8) : bad(), true;
+            if (int k = find(n, {"svcrsm", "svcrza", "svcrsmza"}); k >= 0 && o[1].kind == K::Imm)
+                return u64(o[1].imm) <= 1 ? ins(0xD503407Fu | u32(k + 1) << 9 | u32(o[1].imm) << 8) : bad(), true;
             if (n == "pm" && o[1].kind == K::Imm && u64(o[1].imm) <= 1) return ins(0xD501421Fu | u32(o[1].imm) << 8), true;
             if (!gprs(o[1]) || !o[1].x || !sys_reg(o[0].text, r)) return bad(), true;
             return ins(0xD5000000u | r << 5 | o[1].reg), true;
@@ -1339,6 +1342,192 @@ struct A64Gas {
         }
         return false;
     }
+    // The operands as the table of SVE and SME instructions has them: small letters, no blanks but `*` between two words, no
+    // `#`, and lists written out.
+    static String sve_text(StringView s) {
+        String r;
+        auto word = [](char c) { return std::isalnum(u8(c)) != 0; };
+        for (usize i = 0; i < s.size(); ++i) {
+            char c = s[i];
+            if (c == ' ' || c == '\t') {
+                while (i + 1 < s.size() && (s[i + 1] == ' ' || s[i + 1] == '\t')) ++i;
+                char n = i + 1 < s.size() ? s[i + 1] : ' ';
+                if (!r.empty() && word(r.back()) && (word(n) || n == '#' || (n == '-' && i + 2 < s.size() && std::isdigit(u8(s[i + 2]))))) r += '*';
+            } else if (c != '#') r += char(std::tolower(u8(c)));
+        }
+        for (usize at = 0; (at = r.find('-', at)) != String::npos; ++at) { // z0.s-z3.s
+            usize b = r.find_last_of("{,", at), e = r.find_first_of("},", at);
+            if (b == String::npos || e == String::npos || (r[b + 1] != 'z' && r[b + 1] != 'p')) continue;
+            auto reg = [&](StringView t, u32& v, StringView& kind) {
+                usize dot = min(t.find('.'), t.size());
+                return kind = t.substr(dot), t[0] == r[b + 1] && digits(t.substr(1, dot - 1), v, 31);
+            };
+            u32 lo = 0, hi = 0, count = r[b + 1] == 'z' ? 32 : 16;
+            StringView k1, k2;
+            if (!reg(StringView(r).substr(b + 1, at - b - 1), lo, k1) || !reg(StringView(r).substr(at + 1, e - at - 1), hi, k2) || k1 != k2) continue;
+            String list, kind(k1);
+            for (u32 v = lo;; v = (v + 1) % count) {
+                list += String(1, r[b + 1]) + std::to_string(v) + kind;
+                if (v == hi % count) break;
+                list += ',';
+            }
+            r.replace(b + 1, e - b - 1, list);
+        }
+        return r;
+    }
+    static bool sve_place(const A64SveField& f, i64 v, const i64* vals, u32& w) {
+        if (f.how == '#') return v == i32(f.fixed);
+        if (f.how == '=') {
+            i64 want = vals[f.fixed & 255] + i8(f.fixed >> 8), mod = f.fixed >> 16;
+            return v == (mod ? want & (mod - 1) : want);
+        }
+        i64 unit = f.how == '3' ? 3 : f.how == 'r' ? 90 : f.how == 'h' ? 256 : 1;
+        if (v % unit) return false;
+        v = f.how == 'd' ? v - 1 : f.how == 'n' ? -v : v / unit;
+        if (v < -0x10000 || v > 0xFFFF) return false;
+        u32 held = 0, top = 0;
+        for (const char* b = f.bits; *b; b += 2) {
+            u32 k = u32(b[0] - 'a');
+            held |= 1u << k, top = max(top, k);
+            w |= u32(v >> k & 1) << (b[1] - 'A');
+        }
+        u32 rest = f.fixed;
+        if (f.sign && v >> top & 1) rest |= 0x1FFFFu & ~((2u << top) - 1);
+        return (u32(v) & 0x1FFFF & ~held) == rest;
+    }
+    bool sve_row(const A64SveRow& row, StringView t) {
+        static constexpr StringView patterns[] = {"pow2", "vl1", "vl2", "vl3", "vl4", "vl5", "vl6", "vl7", "vl8", "vl16", "vl32", "vl64", "vl128", "vl256"};
+        static constexpr StringView prefetch[] = {"pldl1keep", "pldl1strm", "pldl2keep", "pldl2strm", "pldl3keep", "pldl3strm", "", "",
+                                                  "pstl1keep", "pstl1strm", "pstl2keep", "pstl2strm", "pstl3keep", "pstl3strm"};
+        i64 vals[std::size(row.fields)] = {};
+        u32 w = row.word, n = 0;
+        int size = -1;
+        auto take = [&](StringView p) { return t.starts_with(p) && (t.remove_prefix(p.size()), true); };
+        for (const char* p = row.text; *p; ++p) {
+            if (*p == '@') {
+                int k = t.empty() ? -1 : int(StringView("bhsd").find(t[0]));
+                if (k < 0 || (size >= 0 && size != k) || !(row.sizes >> k & 1)) return false;
+                size = k, t.remove_prefix(1);
+                continue;
+            }
+            if (*p != '%') {
+                if (t.empty() || t[0] != *p) return false;
+                t.remove_prefix(1);
+                continue;
+            }
+            char c = *++p;
+            i64& v = vals[n];
+            if (c == 'i' || c == 'I' || c == 'L' || c == 'F' || c == 'P' || c == 'R') {
+                usize e = min(t.find_first_of(",]}:"), t.size());
+                StringView s = t.substr(0, e);
+                t.remove_prefix(e);
+                v = -1;
+                if (c == 'P') {
+                    for (usize k = 0; k < std::size(patterns); ++k) if (s == patterns[k]) v = i64(k);
+                    if (s == "mul4" || s == "mul3" || s == "all") v = s == "all" ? 31 : s == "mul3" ? 30 : 29;
+                } else if (c == 'R')
+                    for (usize k = 0; k < std::size(prefetch); ++k) if (!s.empty() && s == prefetch[k]) v = i64(k);
+                if (c == 'F') {
+                    String z(s);
+                    char* end = nullptr;
+                    i32 e8 = fp_imm8(std::strtod(z.c_str(), &end));
+                    if (z.empty() || *end || e8 < 0) return false;
+                    w |= u32(e8) << 5;
+                } else if (v < 0 && !asm_number(s, v)) return false;
+                if (c == 'L') {
+                    usize dot = StringView(row.text).find('.');
+                    int k = size >= 0 ? size : int(StringView("bhsd").find(row.text[dot + 1]));
+                    u64 x = u64(v);
+                    if (k < 3) {
+                        u32 bits = 8u << k;
+                        if (v >= i64{1} << bits || v < -(i64{1} << (bits - 1))) return false;
+                        for (x &= (u64{1} << bits) - 1; bits < 64; bits *= 2) x |= x << bits;
+                    }
+                    i32 enc = A64::bitmask_imm(x, 1);
+                    if (enc < 0) return false;
+                    w |= u32(enc) << 5;
+                }
+                if (c == 'L' || c == 'F') { ++n; continue; }
+                if (c == 'i' && v > 127 && v < 256 && find(name, {"mov", "dup", "cpy"}) >= 0 && (row.sizes ? size == 0 : t.empty() && StringView(row.text).find(".b") != StringView::npos))
+                    v -= 256; // the bytes 128 to 255
+            } else {
+                bool x = c == 'x' || c == 'X' || c == 'y', gp = x || c == 'w' || c == 'W' || c == 'u';
+                if (gp && (c == 'X' || c == 'W') && take(c == 'X' ? "sp" : "wsp")) v = 31;
+                else if (gp && (c == 'x' || c == 'w') && take(c == 'x' ? "xzr" : "wzr")) v = 31;
+                else {
+                    if (c != 't' && !take(c == 'c' ? StringView("pn") : gp ? (x ? StringView("x") : StringView("w")) : StringView(&c, 1))) return false;
+                    usize e = 0;
+                    while (e < t.size() && std::isdigit(u8(t[e]))) ++e;
+                    u32 r = 0;
+                    if (!digits(t.substr(0, e), r, gp ? 30 : 31)) return false;
+                    v = r, t.remove_prefix(e);
+                }
+            }
+            if (!sve_place(a64_sve_fields[row.fields[n]], v, vals, w)) return false;
+            ++n;
+        }
+        return t.empty() && (ins(w | (size > 0 ? u32(size) << 22 : 0)), true);
+    }
+    bool sve(StringView rest) {
+        auto known = [&](StringView n, StringView text) {
+            auto row = std::ranges::lower_bound(a64_sve_rows, n, {}, [](const A64SveRow& r) { return StringView(r.name); });
+            for (; row != std::end(a64_sve_rows) && row->name == n; ++row)
+                if (sve_row(*row, text)) return true;
+            return false;
+        };
+        if (int k = find(name, {"smstart", "smstop"}); k >= 0) {
+            int m = rest.empty() ? 2 : find(lower(rest), {"sm", "za"});
+            if (m < 0) return bad(), true;
+            return ins(0xD503407Fu | u32(m + 1) << 9 | u32(!k) << 8), true;
+        }
+        if (rest.find_first_of("zZpP") == StringView::npos && !std::ranges::binary_search(a64_sve_rows, name, {}, [](const A64SveRow& r) { return StringView(r.name); }))
+            return false;
+        String text = sve_text(rest);
+        if (known(name, text)) return true;
+        if (usize at = text.find("za."), end = text.find(']'), list = text.find('{'); // the size of the group may be left out
+            at != String::npos && end != String::npos && list != String::npos && text.find("vgx") == String::npos) {
+            auto regs = std::count(text.begin() + isize(list), text.begin() + isize(min(text.find('}', list), text.size())), ',') + 1;
+            if (known(name, text.substr(0, end) + ",vgx" + std::to_string(regs) + text.substr(end))) return true;
+        }
+        if (text.ends_with(",lsl*8")) { // #1, lsl #8 is #256
+            String t = text.substr(0, text.size() - 6);
+            i64 v = 0;
+            usize c = t.rfind(',');
+            if (c != String::npos && asm_number(StringView(t).substr(c + 1), v) && v >= -128 && v < 256)
+                return known(name, t.substr(0, c + 1) + std::to_string(v * 256));
+        }
+        for (usize at : {usize{0}, text.find(',') + 1}) // a list of one register may do without its braces
+            if (usize e = text.find(',', at); e != String::npos && text[at] == 'z' && (at == 0 || name.starts_with("tb"))
+                && known(name, text.substr(0, at) + "{" + text.substr(at, e - at) + "}" + text.substr(e))) return true;
+        if (name == "fmov" && (text.ends_with(",0.0") || text.ends_with(",0"))) // no floating-point immediate, but all bits 0
+            return known("mov", text.ends_with(".0") ? text.substr(0, text.size() - 2) : text);
+        if (name == "zero" && text.starts_with('{') && text.ends_with('}')) { // the 64-bit tiles that make up those named
+            u32 mask = 0;
+            if (text == "{za}") mask = 255;
+            else if (text != "{}")
+                for (StringView f : asm_split(StringView(text).substr(1, text.size() - 2), ',')) {
+                    int k = f.size() == 5 && f.starts_with("za") && f[3] == '.' ? int(StringView("bhsd").find(f[4])) : -1;
+                    if (k < 0 || f[2] < '0' || f[2] >= '0' + (1 << k)) return bad(), true;
+                    for (u32 d = u32(f[2] - '0'); d < 8; d += 1u << k) mask |= 1u << d;
+                }
+            return ins(0xC0080000u | mask), true;
+        }
+        // comparisons the other way round, and logical operations with the complement of an immediate
+        static constexpr StringView turned[][2] = {{"cmple", "cmpge"}, {"cmplo", "cmphi"}, {"cmpls", "cmphs"}, {"cmplt", "cmpgt"},
+            {"facle", "facge"}, {"faclt", "facgt"}, {"fcmle", "fcmge"}, {"fcmlt", "fcmgt"}};
+        usize last = text.rfind(','), mid = last == String::npos || !last ? String::npos : text.rfind(',', last - 1);
+        if (mid == String::npos) return false;
+        for (const auto& [from, to] : turned)
+            if (name == from) return known(to, text.substr(0, mid + 1) + text.substr(last + 1) + "," + text.substr(mid + 1, last - mid - 1));
+        i64 v = 0;
+        if (int k = find(name, {"bic", "orn", "eon"}); k >= 0 && asm_number(StringView(text).substr(last + 1), v)) {
+            int size = int(StringView("bhsd").find(text[last - 1]));
+            u64 all = size < 0 || size == 3 ? ~u64{0} : (u64{1} << (8 << size)) - 1;
+            static constexpr StringView plain[] = {"and", "orr", "eor"};
+            return known(plain[k], text.substr(0, last + 1) + std::to_string(i64(~u64(v) & all)));
+        }
+        return false;
+    }
     bool vectors() {
         return three_same() || by_element() || three_long() || two_misc() || shift_immediate() || vector_immediate() || floats()
             || permutes() || dot() || newer_vectors() || crypto();
@@ -1380,6 +1569,7 @@ struct A64Gas {
         StringView rest = sp == StringView::npos ? StringView() : asm_trim(s.substr(sp));
         if (name[0] == '.') return directive(name, rest);
         if (out.size() % 4) return fail("an instruction at an unaligned address");
+        if (sve(rest)) return;
         o.clear();
         for (StringView f : split(rest))
             if (!operand(f, o.emplace_back())) return fail("bad operand '" + String(f) + "'");
