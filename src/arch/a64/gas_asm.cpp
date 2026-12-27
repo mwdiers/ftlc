@@ -34,8 +34,11 @@ struct A64Gas {
 
     String& out;
     Vec<AsmSymRef>* ext;
+    const UnorderedSet<String>* exported = nullptr;
     Vec<Label> labels;
     Vec<Fixup> fixups;
+    struct Difference { AsmDifference of; u32 at; usize stmt; int width; };
+    Vec<Difference> differences;
     String err;
     usize stmt_no = 0, max_align = 4;
     Vec<Op> o;
@@ -150,22 +153,27 @@ struct A64Gas {
             p.ext = x.ext ? x.ext : 11, p.imm = x.imm, p.amount = x.amount;
             return i.x == bool(p.ext & 1);
         }
-        if (f.size() == 2 && (f[1].contains('@') || f[1].starts_with(":lo12:"))) return p.sym = f[1], !p.pre;
+        if (f.size() == 2 && (f[1].contains('@') || f[1].starts_with(":lo12:") || f[1].starts_with(":got_lo12:"))) return p.sym = f[1], !p.pre;
         return f.size() == 2 && asm_number(f[1], p.imm);
     }
     // `sym`, `sym+expr`, `sym-expr`, with @PAGE or @PAGEOFF behind or :lo12: before it.
     bool symbol(StringView s, char kind, u32 w) {
         s = asm_trim(s);
-        for (StringView x : {StringView("@PAGEOFF"), StringView("@PAGE")})
-            if (s.ends_with(x)) {
-                if ((x == "@PAGE") != (kind == 'P')) return false;
+        String turned; // sym@PAGE+8: sym+8@PAGE
+        if (usize at = s.find('@'), plus = at == StringView::npos ? at : s.find_first_of("+-", at); plus != StringView::npos)
+            s = turned = String(s.substr(0, at)) + String(s.substr(plus)) + String(asm_trim(s.substr(at, plus - at)));
+        for (StringView x : {StringView("@PAGEOFF"), StringView("@PAGE"), StringView("@GOTPAGEOFF"), StringView("@GOTPAGE")})
+            if (s.ends_with(x)) { // there is no GOT: a load from it computes the address, as linkers do
+                if (x.ends_with("PAGE") != (kind == 'P')) return false;
                 s = asm_trim(s.substr(0, s.size() - x.size()));
                 break;
             }
-        if (s.starts_with(":lo12:")) {
-            if (kind != 'L') return false;
-            s = asm_trim(s.substr(6));
-        }
+        for (StringView x : {StringView(":lo12:"), StringView(":got_lo12:"), StringView(":got:")})
+            if (s.starts_with(x)) {
+                if ((x == ":got:") != (kind == 'P')) return false;
+                s = asm_trim(s.substr(x.size()));
+                break;
+            }
         usize e = 0;
         while (e < s.size() && (std::isalnum(u8(s[e])) || s[e] == '_' || s[e] == '.' || s[e] == '$')) ++e;
         i64 add = 0;
@@ -467,6 +475,10 @@ struct A64Gas {
         }
         return false;
     }
+    void by_id(bool call, u32 reg) { // C function pointers are ids: a64_call_by_id tells them from addresses
+        ext->push_back({"", reg, u32(out.size()), u32(stmt_no), 'i'});
+        ins(call ? 0x94000000u : 0x14000000u);
+    }
     bool branches() {
         auto to = [&](const Op& p, char kind, u32 w) {
             if (p.kind != K::Label && p.kind != K::Imm) return bad();
@@ -476,10 +488,8 @@ struct A64Gas {
         if (name == "ret" && o.empty()) return ins(0xD65F03C0u), true;
         if (int k = find(name, {"br", "blr", "ret"}); k >= 0) {
             if (!is({K::Gpr}) || !o[0].x || o[0].sp) return bad(), true;
-            if (k < 2 && ext && o[0].reg < 30) { // C function pointers are ids: a64_call_by_id tells them from addresses
-                ext->push_back({"", o[0].reg, u32(out.size()), u32(stmt_no), 'i'});
-                return ins(k ? 0x94000000u : 0x14000000u), true;
-            }
+            if (ext && o[0].reg == 30 && k == 1) ins(0xAA1E03F0u), o[0].reg = 16; // the call changes x30: mov x16, x30
+            if (k < 2 && ext && o[0].reg < 30) return by_id(k == 1, o[0].reg), true;
             return ins(0xD61F0000u | u32(k) << 21 | o[0].reg << 5), true;
         }
         if (name == "b" || name == "bl") {
@@ -553,6 +563,10 @@ struct A64Gas {
             i64 v = 0;
             u32 sf = u32(o[0].x) << 31;
             if (t[0] != '=') return fixups.push_back({String(t), u32(out.size()), stmt_no, 'c'}), ins(0x18000000u | sf >> 1 | o[0].reg), true;
+            // the address of a symbol: adrp and add, which reach it wherever the program is loaded
+            if (!asm_number(t.substr(1), v) && ext && o[0].x)
+                return (symbol(t.substr(1), 'P', 0x90000000u | o[0].reg)
+                        && symbol(t.substr(1), 'L', 0x91000000u | o[0].reg << 5 | o[0].reg)) || (bad(), true);
             if (!asm_number(t.substr(1), v))
                 return fail("'" + String(t) + "': the address of a symbol in a literal is not supported by FTLC "
                             "(use adrp and @PAGEOFF)"), true;
@@ -613,6 +627,8 @@ struct A64Gas {
             if (unscaled || (m.amount && m.imm != 0 && m.imm != i64(scale))) return bad(), true;
             return ins(w | 0x00200800u | m.index << 16 | (m.ext - 8) << 13 | u32(m.amount && (m.imm || !scale)) << 12), true;
         }
+        if (m.sym.contains("@GOTPAGEOFF") || m.sym.starts_with(":got_lo12:"))
+            return (name == "ldr" && !v && r.x && !post && symbol(m.sym, 'L', 0x91000000u | m.reg << 5 | r.reg)) || (bad(), true);
         if (!m.sym.empty()) return (!unscaled && !post && symbol(m.sym, 'L', w | 0x01000000u)) || (bad(), true);
         i64 off = post ? o[2].imm : m.imm;
         if (!unscaled && !post && !m.pre && off >= 0 && !(off & ((1 << scale) - 1)) && off >> scale < 4096)
@@ -1140,11 +1156,21 @@ struct A64Gas {
         }
         if (int k = find(name, {"braa", "brab", "blraa", "blrab"}); k >= 0) {
             if (!is({K::Gpr, K::Gpr}) || !o[0].x || !o[1].x || o[0].sp || (o[1].reg == 31 && !o[1].sp)) return bad(), true;
+            if (ext) return authenticated(k, o[0].reg, o[1].reg), true;
             return ins(0xD71F0800u | u32(k >> 1) << 21 | u32(k & 1) << 10 | o[0].reg << 5 | o[1].reg), true;
         }
+        if (int k = find(name, {"braaz", "brabz", "blraaz", "blrabz"}); k >= 0 && ext && is({K::Gpr}) && o[0].x && !o[0].sp)
+            return authenticated(k, o[0].reg, 32), true;
         if (int k = find(name, {"braaz", "brabz", "blraaz", "blrabz"}); k >= 0)
             return is({K::Gpr}) && o[0].x && !o[0].sp ? ins(0xD61F081Fu | u32(k >> 1) << 21 | u32(k & 1) << 10 | o[0].reg << 5) : bad(), true;
         return false;
+    }
+    // braa and blraa may get a signed id too: check the signature in x16 (or x17), then go through the stub.
+    void authenticated(int k, u32 reg, u32 modifier) { // 32: zero
+        u32 t = modifier == 16 ? 17 : 16;
+        if (reg != t) ins(0xAA0003E0u | reg << 16 | t);
+        ins((modifier == 32 ? 0xDAC133E0u : 0xDAC11000u | modifier << 5) | u32(k & 1) << 10 | t);
+        by_id(k >> 1, t);
     }
     template <usize N>
     static const A64SysName* sys_name(const A64SysName (&t)[N], const String& n) {
@@ -1529,6 +1555,11 @@ struct A64Gas {
         return false;
     }
     bool vectors() {
+        if (o.size() == 3 && o[2].kind == o[0].kind && o[1].kind == o[0].kind && (o[0].kind == K::Vec || o[0].kind == K::Scalar)) {
+            static constexpr StringView turned[][2] = {{"fcmlt", "fcmgt"}, {"fcmle", "fcmge"}, {"faclt", "facgt"}, {"facle", "facge"}};
+            for (const auto& [from, to] : turned)
+                if (name == from) { name = to, std::swap(o[1], o[2]); break; }
+        }
         return three_same() || by_element() || three_long() || two_misc() || shift_immediate() || vector_immediate() || floats()
             || permutes() || dot() || newer_vectors() || crypto();
     }
@@ -1545,11 +1576,16 @@ struct A64Gas {
             while (out.size() % a) ins(0xD503201Fu);
             return;
         }
-        if (d == ".arch" || d == ".arch_extension" || d == ".cpu" || d == ".func" || d == ".endfunc") return;
+        if (d.starts_with(".aeabi_") || d == ".arch" || d == ".arch_extension" || d == ".cpu" || d == ".func" || d == ".endfunc") return;
         if (d == ".ltorg" || d == ".pool") return pool();
         if (int w = asm_data_width(d)) {
             for (StringView s : asm_split(arg, ',')) {
                 i64 v = 0;
+                if (AsmDifference d; !asm_number(asm_trim(s), v) && asm_difference(s, d)) {
+                    differences.push_back({std::move(d), u32(out.size()), stmt_no, w});
+                    out.append(usize(w), '\0');
+                    continue;
+                }
                 if (!asm_number(asm_trim(s), v)) return fail("'" + String(asm_trim(s)) + "' is not a number");
                 for (int k = 0; k < w; ++k) out += char(v >> (8 * k));
             }
@@ -1557,7 +1593,76 @@ struct A64Gas {
         }
         fail("the directive '" + String(d) + "' in arm64 code is not supported by FTLC yet");
     }
+    // Apple's spelling of vector instructions: `add.4s v0, v1, v2`. The suffix is the type of the first vector; the types of
+    // the others follow from the instruction. Gives the usual spelling, or "".
+    static String apple_vectors(StringView s) {
+        usize sp = min(s.find_first_of(" \t"), s.size()), dot = s.find('.');
+        String mn = lower(s.substr(0, min(sp, dot))), type = dot < sp ? lower(s.substr(dot + 1, sp - dot - 1)) : "";
+        StringView rest = s.substr(sp);
+        static constexpr StringView types[] = {"8b", "16b", "2h", "4h", "8h", "2s", "4s", "1d", "2d", "1q", "b", "h", "s", "d"};
+        if (!type.empty() && !contains(types, StringView(type))) return "";
+        auto in = [&](InitList<StringView> l) { return contains(l, StringView(mn)); };
+        // Written without a type, of 128 bits to clang: udot v0, v1, v2[1]
+        if (type.empty() && rest.contains('[') && in({"sdot", "udot", "usdot", "sudot", "fmlal", "fmlsl", "fmlal2", "fmlsl2"})) type = "4s";
+        if (type.empty() && mn != "mov") return "";
+        const bool high = mn.ends_with('2') && mn != "rev32", lanes_only = type.size() == 1;
+        if (high) mn.pop_back();
+        const char elem = type.empty() ? 0 : type.back();
+        const bool full = type == "16b" || type == "8h" || type == "4s" || type == "2d";
+        auto step = [](char e, int by) { usize k = StringView("bhsdq").find(e) + usize(by); return k < 5 ? "bhsdq"[k] : e; };
+        auto whole = [](char e, bool wide) { return std::to_string((wide ? 16 : 8) >> StringView("bhsdq").find(e)) + e; };
+        String others = type, lane(1, elem); // of the operands after the first, and of `v3[1]`
+        bool second_same = false;
+        const bool narrow = in({"shrn", "rshrn", "sqshrn", "sqrshrn", "uqshrn", "uqrshrn", "sqshrun", "sqrshrun", "xtn", "sqxtn",
+                                "uqxtn", "sqxtun", "addhn", "raddhn", "subhn", "rsubhn", "bfcvtn"});
+        const bool wide = in({"saddw", "uaddw", "ssubw", "usubw"});
+        const bool longer = wide || in({"sshll", "ushll", "shll", "sxtl", "uxtl", "saddl", "uaddl", "ssubl", "usubl", "sabdl", "uabdl",
+                                        "sabal", "uabal", "smull", "umull", "smlal", "umlal", "smlsl", "umlsl", "sqdmull", "sqdmlal",
+                                        "sqdmlsl", "pmull"});
+        if (lanes_only || type.empty()) {}
+        else if (narrow) others = whole(step(elem, 1), true);
+        else if (longer) others = whole(step(elem, -1), high), lane[0] = step(elem, -1), second_same = wide;
+        else if (in({"saddlp", "uaddlp", "sadalp", "uadalp", "bfdot", "bfmlalb", "bfmlalt", "bfmmla"}))
+            others = whole(step(elem, -1), full), lane[0] = step(elem, -1);
+        else if (in({"sdot", "udot", "usdot", "sudot", "smmla", "ummla", "usmmla"})) others = full ? "16b" : "8b", lane = "4b";
+        else if (in({"fmlal", "fmlsl"})) others = full ? "4h" : "2h", lane = "h";
+        const bool bf = in({"bfdot"}), table = in({"tbl", "tbx"});
+        if (bf) lane = "2h";
+        String out = mn + (high ? "2" : "");
+        bool braces = false, changed = false;
+        int n = 0; // vectors before this one
+        for (usize k = 0; k < rest.size();) {
+            char c = rest[k];
+            braces = c == '{' || (braces && c != '}');
+            usize e = k + 1;
+            while (e < rest.size() && std::isalnum(u8(rest[e]))) ++e;
+            bool vec = (c == 'v' || c == 'V') && e > k + 1 && e <= k + 3 && std::isdigit(u8(rest[k + 1])) && std::isdigit(u8(rest[e - 1]))
+                && (e == rest.size() || rest[e] != '.');
+            if (std::isalpha(u8(c)) || std::isdigit(u8(c)) || c == '_') {
+                out += rest.substr(k, e - k);
+                if (vec) {
+                    bool indexed = !braces && e < rest.size() && rest[e] == '[';
+                    String t = indexed ? lane : lanes_only ? type : table && braces ? "16b" : n == 0 || (second_same && n == 1) ? type : others;
+                    if (type.empty()) { // mov h0, v1[2]
+                        usize r0 = rest.find_first_not_of(" \t");
+                        t = indexed && r0 != StringView::npos ? String(1, char(std::tolower(u8(rest[r0])))) : "";
+                        if (t == "w") t = "s";
+                        if (t == "x") t = "d";
+                    }
+                    if (t.empty()) return "";
+                    out += "." + t, changed = true, ++n;
+                }
+                k = e;
+                continue;
+            }
+            out += c, ++k;
+        }
+        return changed ? out : "";
+    }
     void statement(StringView s) {
+        String usual; // the same instruction, where Apple spells it differently
+        if (usize v = s.find_first_of("vV"); v != StringView::npos && v > 0) usual = apple_vectors(asm_trim(s));
+        if (!usual.empty()) s = usual;
         s = asm_trim(s);
         for (usize c; (c = s.find(':')) != StringView::npos && c > 0
                       && std::ranges::all_of(s.substr(0, c), [](char ch) { return std::isalnum(u8(ch)) || ch == '_' || ch == '.' || ch == '$'; });
@@ -1577,6 +1682,17 @@ struct A64Gas {
         fail("the arm64 instruction '" + String(s) + "' is not supported by FTLC yet");
     }
     void resolve() {
+        for (const Difference& d : differences) {
+            const Label *a = nullptr, *b = nullptr;
+            for (const Label& l : labels) {
+                if (l.name == d.of.plus) a = &l;
+                if (l.name == d.of.minus) b = &l;
+            }
+            stmt_no = d.stmt;
+            if (!a || !b) return fail("the difference '" + d.of.plus + "-" + d.of.minus + "' needs both labels here");
+            i64 v = (i64(a->pos) - i64(b->pos) + d.of.add) >> d.of.shift;
+            for (int k = 0; k < d.width; ++k) out[d.at + usize(k)] = char(v >> (8 * k));
+        }
         for (const Fixup& f : fixups) {
             stmt_no = f.stmt;
             StringView n = f.label;
@@ -1594,6 +1710,10 @@ struct A64Gas {
             bool page = f.kind == 'P' || f.kind == 'L';
             if (!t) {
                 if (!ext || (f.kind != 'j' && !page)) return fail("undefined label '" + f.label + "'");
+                ext->push_back({f.label, f.add, f.at, u32(f.stmt), f.kind});
+                continue;
+            }
+            if (page && ext && exported && exported->contains(f.label)) {
                 ext->push_back({f.label, f.add, f.at, u32(f.stmt), f.kind});
                 continue;
             }
@@ -1618,8 +1738,8 @@ struct A64Gas {
 }
 
 String assemble_a64(StringView text, String& out, Vec<AsmSymRef>* ext, Vec<Pair<String, usize>>* labels, usize* align,
-                    usize* failed_line) {
-    A64Gas a{.out = out, .ext = ext};
+                    usize* failed_line, const UnorderedSet<String>* exported) {
+    A64Gas a{.out = out, .ext = ext, .exported = exported};
     for (StringView line : asm_split(text, '\n')) {
         a.statement(line);
         if (!a.err.empty()) break;

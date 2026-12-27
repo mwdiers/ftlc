@@ -2741,6 +2741,10 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         work.push_back(g);
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
+    for (const Global& g : m.globals)
+        for (const Global::Reloc& r : g.relocs)
+            if (r.code)
+                if (auto it = pos.find(r.code); it != pos.end()) visit(m.funcs[it->second]);
   again:
     while (!work.empty()) {
         Function* f = take_back(work);

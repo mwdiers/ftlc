@@ -20,6 +20,36 @@ int asm_data_width(StringView d) {
     return d == ".quad" || d == ".8byte" ? 8 : 0;
 }
 
+bool asm_difference(StringView s, AsmDifference& d) {
+    static constexpr StringView names = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$";
+    s = asm_trim(s);
+    if (s.starts_with('(')) {
+        usize close = s.find(')');
+        if (close == StringView::npos) return false;
+        StringView after = asm_trim(s.substr(close + 1));
+        i64 n = 0;
+        if (after.starts_with(">>")) {
+            if (!asm_number(asm_trim(after.substr(2)), n) || n < 0 || n > 31) return false;
+            d.shift = int(n);
+        } else if (after.starts_with('/')) {
+            if (!asm_number(asm_trim(after.substr(1)), n) || n < 1 || (n & (n - 1))) return false;
+            while (i64{1} << d.shift < n) ++d.shift;
+        } else if (!after.empty()) {
+            return false;
+        }
+        s = asm_trim(s.substr(1, close - 1));
+    }
+    usize m = s.find('-');
+    if (m == StringView::npos) return false;
+    StringView b = asm_trim(s.substr(m + 1));
+    usize e = min(b.find_first_of("+-"), b.size());
+    if (e < b.size() && !asm_number(asm_trim(b.substr(e)), d.add)) return false;
+    d.plus = asm_trim(s.substr(0, m)), d.minus = asm_trim(b.substr(0, e));
+    for (const String* n : {&d.plus, &d.minus})
+        if (n->empty() || n->find_first_not_of(names) != String::npos || std::isdigit(u8((*n)[0]))) return false;
+    return true;
+}
+
 StringView asm_trim(StringView s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
@@ -419,6 +449,7 @@ struct Assembler {
         usize after = 0;
     };
     Vec<AsmSymRef>* ext = nullptr;
+    const UnorderedSet<String>* exported = nullptr;
     usize max_align = 1;
     struct Label { String name; usize pos, stmt; };
     Vec<Fixup> fixups;
@@ -589,6 +620,12 @@ struct Assembler {
         return !o.sym.empty() && (o.minus.empty() || !o.tpoff);
     }
     static constexpr StringView label_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$";
+    // For a statement that becomes several instructions: rip-relative addresses count from the end of theirs.
+    usize settled = 0;
+    void end_instruction() {
+        for (; settled < fixups.size(); ++settled)
+            if (fixups[settled].kind == 'r') fixups[settled].after = out.size() - fixups[settled].at - 4;
+    }
     void sym_fixup(const Operand& o, char kind, int bytes = 4) {
         char diff = char('0' + bytes);
         char k = !o.minus.empty() ? diff : o.tpoff ? 't' : kind;
@@ -1303,6 +1340,28 @@ struct Assembler {
             return sized() && (legacy(size, 0, "\x0F" + String(1, char(0x40 + cond_code(name.substr(4)))), &ops[1], 0, ops[0]), true), true;
         if (n == 1 && (name == "jmp" || name == "call")) {
             const Operand& o = ops[0];
+            if (o.star && ext && !target_os_windows) {
+                StringView op = name == "jmp" ? "\xE9" : "\xE8";
+                Operand to = o, r11;
+                r11.kind = 'r', r11.cls = 8, r11.reg = 11;
+                if (o.got) return to.label = o.sym, jump(to, op), true;
+                auto stub = [&] {
+                    out += op;
+                    fixups.push_back({out.size(), "", stmt_no, false, 'i', "", to.reg});
+                    imm(0, 4);
+                };
+                if (o.kind == 'r') return stub(), true;
+                usize skip = 0;
+                if (name == "jmp") { // in a function, perhaps, where r11 is in use: only the flags change unless it is an id
+                    legacy(8, 0, "\x81", nullptr, 7, o), imm(0x10000, 4), end_instruction(); // cmpq $65536, mem
+                    out += "\x72";                                                          // jb 1f
+                    skip = out.size(), out += '\0';
+                    legacy(0, 0, "\xFF", nullptr, 4, o), end_instruction(); // jmp *mem
+                    out[skip] = char(out.size() - skip - 1);
+                }
+                legacy(8, 0, "\x8B", &r11, 0, o), end_instruction(), to = r11; // 1: movq mem, %r11
+                return stub(), true;
+            }
             if (o.star) return legacy(0, 0, "\xFF", nullptr, name == "jmp" ? 4 : 2, o), true;
             if (!is_label(o)) return fail("this jump target is not supported by FTLC yet"), true;
             return jump(o, name == "jmp" ? "\xE9" : "\xE8"), true;
@@ -1531,7 +1590,15 @@ struct Assembler {
                 if (vsib) return gather(name, ops);
             }
             String nm(name);
-            if (any_of(ops, [](const Operand& o) { return o.got; })) {
+            if (nm[0] != 'j' && nm != "call" && nm != "callq" && !nm.starts_with("loop") && nm != "xbegin" && nm != "xbeginl")
+                for (Operand& o : ops)
+                    if (o.kind == 'l' && symbol(o.label, o)) o.kind = 'm', o.label_imm = o.imm; // mov sym, %reg
+            // There is no GOT: as linkers do, `op sym@GOTPCREL(%rip), %reg` becomes `op $sym, %reg`.
+            if (!ops.empty() && !nm.starts_with("mov") && any_of(ops, [](const Operand& o) { return o.got && !o.star; })) {
+                if (ops.size() == 2 && ops[1].got && ops[0].kind == 'r' && nm.starts_with("test")) std::swap(ops[0], ops[1]);
+                if (ops[0].got) ops[0].got = ops[0].rip = false, ops[0].kind = 'i', ops[0].imm = 0x10000000, imm_op = &ops[0];
+            }
+            if (any_of(ops, [](const Operand& o) { return o.got && !o.star; })) {
                 if ((nm != "mov" && nm != "movq") || ops.size() != 2 || !ops[0].rip || !ops[1].gpr() || ops[1].cls != 8)
                     return fail("@GOTPCREL only in 'movq sym@GOTPCREL(%rip), %reg'");
                 nm = "leaq";
@@ -1554,11 +1621,10 @@ struct Assembler {
     void run(StringView text) {
         String line;
         auto flush = [&] {
-            usize from = fixups.size();
+            settled = fixups.size();
             if (err.empty()) statement(line);
             if (err.empty() && imm_op) fail("a symbol as this instruction's immediate is not supported by FTLC yet");
-            for (usize k = from; k < fixups.size(); ++k)
-                if (fixups[k].kind == 'r') fixups[k].after = out.size() - fixups[k].at - 4;
+            end_instruction();
             line.clear();
             ++stmt_no;
         };
@@ -1603,6 +1669,10 @@ struct Assembler {
         };
         for (const Fixup& f : fixups) {
             stmt_no = f.stmt;
+            if (f.kind == 'i') {
+                ext->push_back({"", f.add, u32(f.at), u32(f.stmt), 'i'});
+                continue;
+            }
             const Label* target = find(f.label, f.stmt);
             auto put = [&](i64 v, usize n) {
                 for (usize k = 0; k < n; ++k) out[f.at + k] = char(v >> (8 * k) & 0xFF);
@@ -1616,7 +1686,7 @@ struct Assembler {
                 continue;
             }
             usize field = f.short_ ? 1 : 4;
-            if (!target) {
+            if (!target || (ext && exported && (f.kind == 'r' || f.kind == 'a' || f.kind == 'q') && exported->contains(f.label))) {
                 if (!ext || f.short_)
                     return fail("undefined label '" + f.label + "' (symbols are not supported by FTLC yet)");
                 i64 add = f.kind == 'r' ? f.add - i64(f.after) : f.add;
@@ -1683,10 +1753,30 @@ String att_register_name(int num, int size) {
     return gpr8[num];
 }
 
+// r11, or r10 for r11 itself, changes only when the register holds an id: a call may change it.
+String x64_call_by_id(usize ids) {
+    String out;
+    auto bytes = [&](InitList<u32> v) { for (u32 b : v) out += char(b); };
+    auto word = [&](i64 v) { for (int k = 0; k < 4; ++k) out += char(v >> (8 * k)); };
+    for (u32 r = 0; r < 16; ++r) {
+        u32 b = r >> 3, t = r == 11 ? 2 : 3;
+        bytes({0x48 | b, 0x81, 0xF8 | (r & 7)}), word(0x10000);                       // cmp $65536, %r
+        bytes({0x73, 14});                                                           // jae 1f
+        bytes({0x4C, 0x8D, 0x05 | t << 3});                                          // lea table(%rip), %t
+        word(i64(16 * x64_by_id_stub_size) - i64(out.size() + 4));
+        bytes({0x4D | b << 1, 0x8D, 0x04 | t << 3, 0xC0 | (r & 7) << 3 | t});         // lea (%t,%r,8), %t
+        bytes({0x41, 0xFF, 0xE0 | t});                                               // jmp *%t
+        bytes({0x40 | b, 0xFF, 0xE0 | (r & 7)});                                     // 1: jmp *%r
+        while (out.size() % x64_by_id_stub_size) out += char(0xCC);
+    }
+    for (usize k = 0; k < ids; ++k) bytes({0x0F, 0x0B, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}); // ud2: nothing asm can call
+    return out;
+}
+
 String assemble_att(StringView text, String& out, Vec<AsmSymRef>* ext, Vec<Pair<String, usize>>* labels, usize* align,
-                    usize* failed_line) {
+                    usize* failed_line, const UnorderedSet<String>* exported) {
     Assembler a(out);
-    a.ext = ext;
+    a.ext = ext, a.exported = exported;
     a.run(text);
     if (labels)
         for (const Assembler::Label& l : a.labels)
@@ -1741,6 +1831,7 @@ struct GasExpander {
     int depth = 0;
     String macro_name, irp_param;
     Vec<String> body, irp_values;
+    UnorderedMap<String, String> late; // names of .set, for what came before it
     i64 rept = 0;
     usize expansions = 0, counter = 0;
     usize repeated = 0;
@@ -1776,6 +1867,79 @@ struct GasExpander {
             k = e;
         }
         return r;
+    }
+    // Compilers write .set after the code that uses the name: `.set .LC7,.LC5+12`, or `.set alias,function` for a second
+    // global name. The first is replaced by its value, the second becomes a label.
+    void set_late(String& text) const {
+        struct Alias {
+            String base;
+            i64 off = 0;
+            bool exported = false;
+        };
+        UnorderedMap<String, Alias> names;
+        for (auto& [name, value] : late) {
+            if (labels.contains(name) || name == ".") continue;
+            Alias a{value};
+            usize k = value.find_first_of("+-", 1);
+            if (!asm_number(value, a.off)) {
+                a.base = String(asm_trim(StringView(value).substr(0, k)));
+                if (k != String::npos && !asm_number(StringView(value).substr(k + (value[k] == '+')), a.off)) continue;
+                if (a.base.empty() || !std::ranges::all_of(a.base, word_char)) continue;
+            } else a.base.clear();
+            names[name] = a;
+        }
+        if (names.empty()) return;
+        UnorderedMap<String, String> extra; // the exported names of a label
+        for (StringView l : asm_split(text, '\n'))
+            for (StringView st : asm_split(l, ';')) {
+                usize sp = (st = asm_trim(st)).find_first_of(" \t");
+                StringView d = st.substr(0, sp);
+                if (sp == StringView::npos || (d != ".globl" && d != ".global" && d != ".weak")) continue;
+                for (StringView n : asm_split(st.substr(sp), ',')) {
+                    auto it = names.find(String(asm_trim(n)));
+                    if (it == names.end() || it->second.off || !labels.contains(it->second.base)) continue;
+                    if (!exchange(it->second.exported, true)) extra[it->second.base] += "; " + it->first + ":";
+                }
+            }
+        String r;
+        bool start = true; // of a statement
+        for (usize k = 0; k < text.size();) {
+            char c = text[k];
+            if (c == '"') {
+                usize e = k + 1;
+                while (e < text.size() && text[e] != '"') e += text[e] == '\\' ? 2 : 1;
+                e = min(e + 1, text.size());
+                r.append(text, k, e - k), k = e, start = false;
+                continue;
+            }
+            usize e = k;
+            while (e < text.size() && word_char(text[e])) ++e;
+            if (e == k) {
+                start = c == '\n' || c == ';' || (start && (c == ' ' || c == '\t'));
+                r += text[k++];
+                continue;
+            }
+            String w = text.substr(k, e - k);
+            bool label = start && e < text.size() && text[e] == ':';
+            auto it = label || start || (k && text[k - 1] == '%') ? names.end() : names.find(w);
+            if (it != names.end() && !it->second.exported) {
+                i64 off = it->second.off, more = 0;
+                usize n = e + 1;
+                while (n < text.size() && std::isalnum(u8(text[n]))) ++n;
+                if (e < text.size() && (text[e] == '+' || text[e] == '-')
+                    && asm_number(StringView(text).substr(e + (text[e] == '+'), n - e - (text[e] == '+')), more))
+                    off += more, e = n;
+                const String& base = it->second.base;
+                w = base.empty() ? std::to_string(off) : off ? base + (off > 0 ? "+" : "") + std::to_string(off) : base;
+            }
+            r += w, k = e;
+            if (label) {
+                r += text[k++];
+                if (auto x = extra.find(w); x != extra.end()) r += x->second + "; ";
+            }
+            start = false;
+        }
+        text = std::move(r);
     }
     // The .req names among the operands: `dst`, and `dst.16b` of a vector register.
     String with_regs(StringView s) const {
@@ -1958,6 +2122,7 @@ struct GasExpander {
             i64 n = 0;
             String text = substitute(asm_trim(v));
             bool expr = text.find_first_of("+-*/") != String::npos;
+            late[name] = asm_number(text, n) ? std::to_string(n) : text;
             values[name] = asm_number(text, n) ? std::to_string(n) : expr ? "(" + text + ")" : text;
             return;
         }
@@ -2072,6 +2237,7 @@ String asm_expand(StringView text, String& out, usize* err_line) {
     if (g.err.empty() && (g.depth || !g.conds.empty()))
         g.err = g.depth ? "a '.macro', '.rept' or '.irp' without its end" : "an '.if' without '.endif'";
     if (err_line) *err_line = n - 1;
+    if (g.err.empty() && !g.late.empty()) g.set_late(out);
     if (out.contains('\'')) out = character_numbers(out);
     return g.err;
 }

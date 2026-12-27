@@ -337,7 +337,7 @@ static void place_sections(LowerShared& sh, const Vec<Pair<Var*, u32>>& bounds) 
         obj.data.resize(obj.size, 0);
         obj.align = max(obj.align, al);
         obj.zero &= g.zero, obj.readonly &= g.readonly;
-        for (const Global::Reloc& r : g.relocs) obj.relocs.push_back({r.offset + at, r.string_index, r.global_index, r.addend});
+        for (const Global::Reloc& r : g.relocs) obj.relocs.push_back({r.offset + at, r.string_index, r.global_index, r.addend, r.code, r.relative, r.width});
         g.relocs.clear();
         moved[v->id] = {it->second, at};
         sh.section_at[v] = at;
@@ -382,6 +382,8 @@ class Lowerer {
             if (weak_undef(f)) std::fill_n(g->data.begin() + off, target_ptr_size, 0);
         Vec<Pair<Var*, u32>> bounds = prog.section_vars.empty() ? Vec<Pair<Var*, u32>>{} : section_bounds(prog);
         mod.globals.reserve(prog.globals.size());
+        struct CodeReloc { u32 global, reloc; Func* code; };
+        Vec<CodeReloc> code_relocs;
         for (Var* g : prog.globals) {
             Global& gl = mod.globals.emplace_back();
             gl.name = String(interner().name(g->name));
@@ -396,6 +398,11 @@ class Lowerer {
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->relocs) {
+                if (r.code) [[unlikely]] {
+                    code_relocs.push_back({u32(&gl - mod.globals.data()), u32(gl.relocs.size()), r.code});
+                    gl.relocs.push_back({r.offset, -1, -1, r.addend, nullptr, r.relative, r.width});
+                    continue;
+                }
                 if (r.target && r.target->weak_undef) [[unlikely]] {
                     u64 v = u64(r.addend);
                     std::memcpy(gl.data.data() + r.offset, &v, target_ptr_size);
@@ -437,6 +444,15 @@ class Lowerer {
             sh.helpers.store(nullptr, std::memory_order_relaxed);
             done = dynamic ? sh.created.size() : done + wave.size();
         }
+        for (const CodeReloc& r : code_relocs) {
+            Global& g = mod.globals[r.global];
+            if (r.code->lower_node) g.relocs[r.reloc].code = LowerShared::node_of(r.code).irf;
+        }
+        std::erase_if(code_relocs, [](const CodeReloc& r) { return r.code->lower_node; });
+        for (const CodeReloc& r : code_relocs) // the code is not in the program
+            std::erase_if(mod.globals[r.global].relocs, [](const Global::Reloc& x) {
+                return !x.code && x.string_index < 0 && x.global_index < 0;
+            });
         Vec<u8> seen(sh.node.size(), 0);
         Vec<u32> work;
         Vec<Pair<Func*, Func*>> undefined;

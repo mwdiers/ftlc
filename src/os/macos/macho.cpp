@@ -245,6 +245,13 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         const auto& g = m.globals[i];
         if (g.zero || !glob_live[i]) continue;
         for (const auto& r : g.relocs) {
+            if (r.code) {
+                u64 at = glob_addr[i] + r.offset;
+                Bytes& to = at < con.addr ? ro : at < data.addr ? con : data;
+                r.put_code(to.data.data() + (at - to.addr), text_addr, glob_addr[i]);
+                if (!r.relative) pointers.push_back(at);
+                continue;
+            }
             u64 v = (r.global_index >= 0 ? glob_addr[r.global_index]
                                          : str_addr[r.string_index]) + u64(r.addend);
             pointer(glob_addr[i] + r.offset, v);

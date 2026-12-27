@@ -633,7 +633,10 @@ Stmt* Parser::asm_blob(
                       : l == 'i' || l == 'n' || l == 'e' ? v >= INT32_MIN && v <= INT32_MAX : false;
             return fits;
         };
-        if (x.reg >= 0 && imm && !out && constant_int(o.e, &x.imm) && in_range(x.imm)) {
+        if (imm && !out && !gpr && !xmm && !mem && x.reg < 0 && asm_symbol(decay(o.e), x.sym)) {
+            x.kind = 'i';
+            constant_int(decay(o.e), &x.imm);
+        } else if (x.reg >= 0 && imm && !out && constant_int(o.e, &x.imm) && in_range(x.imm)) {
             x.kind = 'i', x.reg = -1;
         } else if (x.reg >= 0) {
             if (!x.kind) x.kind = 'r';
@@ -702,7 +705,13 @@ Stmt* Parser::asm_blob(
             if (arg_regs[k] == r) return k;
         return -1;
     };
-    bool direct = labels.empty() && !(used_gpr & callee_saved);
+    const bool outline = exchange(asm_outline_, false);
+    auto again = [&] {
+        asm_outline_ = true;
+        return asm_blob(tmpl, outs, ins, clobbers, labels, loc);
+    };
+    if (!outline && std::ranges::any_of(ops, [](const Op& x) { return !x.sym.empty(); })) return again();
+    bool direct = !outline && labels.empty() && !(used_gpr & callee_saved);
     const Op* direct_out = nullptr;
     for (const Op& x : ops) {
         if (x.kind == 'i') continue;
@@ -722,7 +731,7 @@ Stmt* Parser::asm_blob(
     saved = used_gpr & callee_saved;
     auto at = [&](usize slot, int reg) { return std::to_string(slot * 8) + "(%" + att_register_name(reg, 8) + ")"; };
     auto reg64 = [&](int r) { return "%" + att_register_name(r, 8); };
-    String text;
+    String text = outline ? "pushq %rbp\nmovq %rdi, %rax\n" : "";
     Vec<Pair<int, usize>> save_slots;
     for (int r = 0; r < 16; ++r)
         if (saved >> r & 1) save_slots.push_back({r, nslots++});
@@ -759,6 +768,8 @@ Stmt* Parser::asm_blob(
             case 'k': return "%k" + std::to_string(x.reg);
             case 'm': return (mod == 'H' ? "8(" : "(") + reg64(x.reg) + ")";
             case 'i':
+                if (!x.sym.empty() && (!x.imm || mod == 'c' || mod == 'P' || mod == 'a')) // $f is C's pointer: an id
+                    return (mod == 'c' || mod == 'P' || mod == 'a' ? "" : "$") + x.sym;
                 return (mod == 'c' || mod == 'P' || mod == 'a' || mod == 'n' ? "" : "$")
                     + std::to_string(mod == 'n' ? i64(0 - u64(x.imm)) : x.imm);
             default: unsupported("a flag output used in the template");
@@ -836,7 +847,9 @@ Stmt* Parser::asm_blob(
         if (r != base) text += "movq " + at(slot, base) + ", " + reg64(r) + "\n";
     for (auto [r, slot] : save_slots)
         if (r == base) text += "movq " + at(slot, base) + ", " + reg64(r) + "\n";
-    bool dual = text.contains('\1');
+    if (outline) text += "popq %rbp\nret\n";
+    bool dual = !outline && text.contains('\1'), symbols = false;
+    Vec<AsmSymRef> refs;
     String invalid;
     auto assemble = [&](bool vex) {
         String t, code;
@@ -844,13 +857,19 @@ Stmt* Parser::asm_blob(
             if (c != '\1') t += c;
             else if (vex) t += 'v';
         asm_directives(t, loc);
-        if (String err = assemble_att(t, code); err.starts_with("invalid: "))
+        if (!outline && !target_os_windows)
+            for (StringView l : asm_split(t, '\n'))
+                if (l = asm_trim(l); l.starts_with("call") && l.contains('*')) symbols = true;
+        if (String err = assemble_att(t, code, outline ? &refs : nullptr); err.starts_with("undefined label") && !outline)
+            symbols = true;
+        else if (err.starts_with("invalid: "))
             invalid = "invalid inline assembly: " + err.substr(9) + " in \"" + tmpl + "\"";
         else if (!err.empty())
             unsupported(err + " in \"" + tmpl + "\"");
         return code;
     };
     String code = assemble(false);
+    if (symbols) return again();
     if (dual && invalid.empty()) {
         u32 n = u32(code.size());
         code = String{char(n), char(n >> 8), char(n >> 16), char(n >> 24)} + code + assemble(true);
@@ -870,6 +889,7 @@ Stmt* Parser::asm_blob(
         asm_invalid_text.push_back({u64(loc.line) << 24 | min<u32>(loc.col, 0xffffff), std::move(msg)});
         return mark;
     }
+    if (outline) asm_host(exchange(code, {}), std::move(refs), loc);
     return asm_run(ops, direct, nslots, goto_slot, std::move(code), dual, labels, loc);
 }
 
@@ -889,7 +909,7 @@ Stmt* Parser::asm_run(Vec<AsmReg>& ops, bool direct, usize nslots, usize goto_sl
     for (const Op& x : ops)
         if (direct && x.kind == 'r' && x.out) direct_out = &x;
     auto out_value = [&](Expr* v, Type* t) { return cast(t->kind == TypeKind::Bool ? cast(v, uchar_type) : v, t); };
-    lx_.strings.push_back(std::move(code));
+    if (!asm_host_) lx_.strings.push_back(std::move(code));
     if (direct) {
         Expr* seq = nullptr;
         if (Expr* e = direct_out ? direct_out->o->e : nullptr; e && e->is_lvalue() && e->kind != ExprKind::Var && !e->bit_width)
@@ -943,9 +963,14 @@ Stmt* Parser::asm_run(Vec<AsmReg>& ops, bool direct, usize nslots, usize goto_sl
             seq = comma(seq, assign(slot_as(x.slot, e->ty), e));
         }
     }
-    Expr* call = mk(ExprKind::Syscall, long_type, loc);
-    call->ival = asm_imm(AsmOp::Blob, i64(lx_.strings.size() - 1) | (dual ? asm_blob_dual : 0));
-    if (buf) call->args().push_back(cast(decay(var_ref(buf, loc)), long_type));
+    Expr* call = nullptr;
+    if (Func* host = exchange(asm_host_, nullptr)) {
+        call = this->call(host, {buf ? cast(decay(var_ref(buf, loc)), long_type) : int_lit(0, long_type, loc)}, loc);
+    } else {
+        call = mk(ExprKind::Syscall, long_type, loc);
+        call->ival = asm_imm(AsmOp::Blob, i64(lx_.strings.size() - 1) | (dual ? asm_blob_dual : 0));
+        if (buf) call->args().push_back(cast(decay(var_ref(buf, loc)), long_type));
+    }
     seq = comma(seq, call);
     for (Op& x : ops)
         if (x.out && x.kind == 'f') seq = comma(seq, assign(x.o->e, cast(cast(slot(x.slot), uchar_type), x.o->e->ty)));
@@ -1036,6 +1061,7 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
                 case 'X': gpr = mem = imm = fp = true, letters += 'i'; break;
                 case 'm': case 'o': case 'V': case 'Q': mem = true; break;
                 case 'w': case 'x': case 'y': fp = true, x.top = l == 'w' ? 32 : l == 'x' ? 16 : 8; break;
+                case 'S': case 's': imm = true; break;
                 case 'i': case 'n': case 'I': case 'J': case 'K': case 'L': case 'M': case 'N': case 'Z':
                     imm = true, letters += l;
                     break;
@@ -1051,6 +1077,8 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
             if (!a64_register(lower(*named), x.reg, is_fp) || (!is_fp && x.reg > 30))
                 unsupported("register variable '" + *named + "'");
             x.kind = is_fp ? 'x' : 'r', x.raw = !is_fp && !whole;
+        } else if (imm && !out && !gpr && !fp && !mem && asm_symbol(decay(o.e), x.sym)) {
+            x.kind = 'i';
         } else if (constant && std::ranges::any_of(letters, [&](char l) { return in_range(l, x.imm); })) {
             x.kind = 'i', x.zero = letters.contains('Z') && x.imm == 0;
         } else if (imm && !out && !gpr && !fp && !mem) {
@@ -1078,6 +1106,13 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
     for (AsmOperand& o : outs) ops.push_back(classify(o, true));
     for (AsmOperand& o : ins) ops.push_back(classify(o, false));
     if (impossible) return asm_impossible_stmt(loc);
+    const bool outline = exchange(asm_outline_, false);
+    auto again = [&] {
+        asm_outline_ = true;
+        return asm_blob_a64(tmpl, outs, ins, clobbers, labels, loc);
+    };
+    if (!outline && std::ranges::any_of(ops, [](const Op& x) { return !x.sym.empty(); })) return again();
+    if (outline) used |= 1u << 30; // a call in the code changes it
     // The registers that a call may change come first. x18 is the platform's, x29 and x30 are the frame's.
     auto take = [&] {
         for (int r = 0; r < 29; ++r)
@@ -1092,7 +1127,7 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
         return 0;
     };
     usize nslots = 0;
-    bool direct = labels.empty(), one_out = false;
+    bool direct = !outline && labels.empty(), one_out = false;
     for (Op& x : ops) {
         if (x.kind == 'i') continue;
         if (x.match >= 0) x.reg = ops[x.match].reg;
@@ -1138,6 +1173,7 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
         if (x.kind == 'r' && mod == 'a') return "[x" + n + "]";
         if (x.kind == 'm' && (!mod || mod == 'a')) return "[x" + n + "]";
         if (x.kind == 'x' && (!mod || StringView("bhsdqvz").contains(mod))) return (mod ? mod : 'v') + n;
+        if (x.kind == 'i' && !x.sym.empty() && (!mod || StringView("xcaP").contains(mod))) return x.sym;
         if (x.kind == 'i' && x.imm == 0 && (mod == 'w' || mod == 'x' || (!mod && x.zero)))
             return mod == 'w' || (!mod && x.o->e->ty->size <= 4) ? "wzr" : "xzr";
         if (x.kind == 'i' && (!mod || StringView("wxca").contains(mod))) return std::to_string(x.imm);
@@ -1209,13 +1245,18 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
         quote ^= expanded[k] == '"' && (!k || expanded[k - 1] != '\\');
         if (expanded[k] == ';' && !quote) expanded[k] = '\n';
     }
-    if (err.empty()) err = assemble_a64(expanded, code);
+    Vec<AsmSymRef> refs;
+    if (outline) expanded += "\nret\n";
+    if (err.empty()) err = assemble_a64(expanded, code, outline ? &refs : nullptr);
+    if (!outline && (err.starts_with("undefined label") || err.contains("in a literal is not supported")
+                     || (err.empty() && expanded.contains("blr")))) return again();
     if (!err.empty()) unsupported(err + " in \"" + tmpl + "\"");
+    if (outline) asm_host(exchange(code, {}), std::move(refs), loc);
     return asm_run(ops, direct, nslots, goto_slot, std::move(code), false, labels, loc);
 }
 
 void Parser::define_asm_functions() {
-    for (AsmFile& af : asm_files_) resolve_asm_symbols(af);
+    for (; asm_resolved_ < asm_files_.size(); ++asm_resolved_) resolve_asm_symbols(asm_files_[asm_resolved_]);
     for (const auto& [sym, at] : asm_funcs_) prog_.asm_defs.push_back(String(interner().name(sym)));
     UnorderedMap<const Func*, u32> symbol_of;
     for (const auto& [sym, f] : asm_symbol_funcs_)
@@ -1231,7 +1272,7 @@ void Parser::define_asm_functions() {
                 fatal(f->loc, "multiple definition of '{}' (file-scope asm defines it too)", n);
             if (!c_weak) continue;
         }
-        if (asm_files_[it->second.first].indirect)
+        if (asm_files_[it->second.first].indirect && target_os_windows)
             for (Type* p : f->ty->params)
                 if (p->kind == TypeKind::Ptr && p->base->kind == TypeKind::Func) {
                     StringView n = interner().name(f->name);
@@ -1242,25 +1283,126 @@ void Parser::define_asm_functions() {
                     break;
                 }
         constexpr bool a64 = arch_info.arch == Arch::A64;
+        bool al = !a64 && f->ty->variadic; // the number of vector registers used, at most
         if constexpr (a64) lx_.strings.emplace_back("\0\0\0\x14", 4);
+        else if (al) lx_.strings.emplace_back("\xB8\x08\0\0\0\xE9\0\0\0\0", 10);
         else lx_.strings.emplace_back("\xE9\0\0\0\0", 5);
         usize s = lx_.strings.size() - 1;
         prog_.asm_refs[i64(s)].push_back(
-            {asm_files_[it->second.first].host, nullptr, i64(it->second.second), a64 ? 0u : 1u, 'j'});
+            {asm_files_[it->second.first].host, nullptr, i64(it->second.second), a64 ? 0u : al ? 6u : 1u, 'j'});
         f->body = asm_defined_body(f, s);
         if (f->ty->variadic) asm_variadic_.emplace(f, s);
         else if (f->ty->params.empty()) asm_no_params_.emplace(f, s);
     }
+    asm_variadic_calls();
+}
+
+// C that calls a variadic function of assembly passes the arguments as the C ABI does: through a view of its code that
+// has a parameter for each. Apple has the variable ones on the stack, so the unused registers are filled first.
+void Parser::asm_variadic_calls() {
+    for (AsmCall& c : exchange(asm_calls_, {})) {
+        const usize* code = asm_code_of(c.callee, asm_variadic_);
+        if (!code) continue;
+        SrcLoc loc = c.call->loc;
+        Override in(fn_, c.in);
+        const Vec<Type*>& ps = c.callee->ty->params;
+        Vec<Type*> types;
+        Vec<Expr*> args;
+        usize ints = 0;
+        for (usize k = 0; k < c.args.size(); ++k) {
+            Expr* x = c.args[k];
+            if (k < c.fixed) {
+                ints += ps[k]->kind == TypeKind::Ref || !ps[k]->is_float();
+                types.push_back(ps[k]), args.push_back(x);
+                continue;
+            }
+            if (k == c.fixed && target_os_macos)
+                for (; ints < 8; ++ints) types.push_back(long_type), args.push_back(int_lit(0, long_type, loc));
+            bool number = x->ty->is_float() && !(!target_os_macos && x->ty->kind == TypeKind::Double && x->ty->alt == 1);
+            if (!number && !x->ty->is_scalar() && x->ty->kind != TypeKind::Array)
+                fatal(x->loc, "a variadic argument of type '{}' for '{}', which assembly defines, is not supported by FTLC yet",
+                      Types::display(x->ty), interner().name(c.callee->name));
+            if (number && !target_os_macos) {
+                types.push_back(double_type), args.push_back(cast(x, double_type));
+                continue;
+            }
+            if (number) {
+                Var* v = new_temp(double_type, loc);
+                x = comma(assign(var_ref(v, loc), cast(x, double_type)),
+                          pun(deref(cast(addr_of(var_ref(v, loc)), ptr(long_type)), loc)));
+            }
+            types.push_back(long_type), args.push_back(cast(decay(x), long_type));
+        }
+        c.call->fn = asm_view(c.callee, *code, func(c.callee->ty->base, std::move(types), false));
+        c.call->set_args(std::move(args));
+    }
+}
+
+// The asm statements and calls in functions that were read only after all files.
+void Parser::define_late_asm() {
+    while (asm_resolved_ < asm_files_.size() || !asm_calls_.empty()) {
+        for (; asm_resolved_ < asm_files_.size(); ++asm_resolved_) resolve_asm_symbols(asm_files_[asm_resolved_]);
+        asm_variadic_calls();
+        drain_lazy();
+    }
+}
+
+// An "i" operand that is the address of a function or a variable gets a name for the code of the statement.
+bool Parser::asm_symbol(Expr* e, String& name) {
+    while (e->kind == ExprKind::Cast && e->a && e->ty->size == 8) e = e->a;
+    Func* f = nullptr;
+    Var* v = nullptr;
+    if (i64 id; e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func && constant_int(e, &id)
+                && id >= first_func_id && id - first_func_id < i64(func_by_id_.size()))
+        f = func_by_id_[usize(id - first_func_id)];
+    else if (e->kind == ExprKind::AddrOf && e->a && e->a->kind == ExprKind::Var && e->a->var->global) v = e->a->var;
+    else return false;
+    name = ".Lftl_symbol" + std::to_string(asm_named_.size());
+    asm_named_.emplace(name, Pair<Func*, Var*>{f, v});
+    return true;
+}
+
+// The code of an asm statement that names symbols: a function which gets the address of the operands.
+void Parser::asm_host(String code, Vec<AsmSymRef> refs, SrcLoc loc) {
+    lx_.strings.push_back(std::move(code));
+    Func* f = arena().make<Func>();
+    f->name = interner().intern("__ftl_asm_statement" + std::to_string(lx_.strings.size() - 1));
+    f->ty = func(void_type, {long_type}, false);
+    f->loc = loc;
+    f->params.push_back(new_var(0, long_type));
+    f->locals.push_back(f->params.back());
+    f->body = asm_defined_body(f, lx_.strings.size() - 1);
+    prog_.funcs.push_back(f);
+    AsmFile& af = asm_files_.emplace_back();
+    af.loc = loc, af.host = f, af.code = lx_.strings.size() - 1, af.ext = std::move(refs);
+    asm_host_ = f;
 }
 
 // Apple's arm64 calls put the variable arguments on the stack, 8 bytes each. FTLC's variadic functions take a pointer to
 // just that as their last parameter, so a call from assembly only has to add it. On Linux they are in registers first:
 // the stub saves those where rt/runtime/asm_args.c expects them.
 Func* Parser::asm_variadic_stub(Func* f, SrcLoc loc) {
-    int ints = 0, floats = 0;
-    for (const Type* p : f->ty->params) ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
-    if (!target_is_x64 && (ints > 7 || floats > 8))
-        fatal(loc, "assembly: a call of variadic function '{}' with more than 7 fixed parameters", interner().name(f->name));
+    int ints = 0, floats = 0, stack = 0; // stack: bytes of fixed parameters there, which Apple packs
+    for (const Type* p : f->ty->params) {
+        int& n = p->kind != TypeKind::Ref && p->is_float() ? floats : ints;
+        if (++n <= 8) continue;
+        int size = target_os_macos && p->kind != TypeKind::Ref ? max(int(p->size), 1) : 8;
+        stack = (stack + size - 1) / size * size + size;
+    }
+    stack = (stack + 7) / 8 * 8;
+    if (arch_info.arch == Arch::A64 && target_os_linux && floats > 8 && ints < 8)
+        fatal(loc, "assembly: a call of variadic function '{}' with more than 8 fixed floating-point parameters",
+              interner().name(f->name));
+    // Where the list itself goes when no general register is left, and the copied stack parameters.
+    auto copy_stack = [&](const String& from, const String& list) {
+        String text;
+        if (!stack && ints < 8) return text;
+        text += "sub sp, sp, " + std::to_string((stack + 8 + 15) / 16 * 16) + "\n";
+        for (int k = 0; k < stack; k += 8)
+            text += "ldr x11, [" + from + ", " + std::to_string(k) + "]\nstr x11, [sp, " + std::to_string(k) + "]\n";
+        if (ints >= 8) text += "str " + list + ", [sp, " + std::to_string(stack) + "]\n";
+        return text;
+    };
     String code;
     u32 call_at = 4;
     if constexpr (asm_variadic_abi && target_is_x64) {
@@ -1291,17 +1433,26 @@ Func* Parser::asm_variadic_stub(Func* f, SrcLoc loc) {
         text += "add x9, sp, 320\nadd x10, sp, 384\nstp x10, x9, [sp, 24]\n"
                 "movz x11, 0x7c15\nmovk x11, 0x7f4a, lsl 16\nmovk x11, 0x79b9, lsl 32\nmovk x11, 0x9e37, lsl 48\n"
                 "eor x11, x11, x9\nstr x11, [sp, 40]\nstr x11, [sp, 312]\n";
-        String list = "x" + std::to_string(ints);
-        text += "add " + list + ", x9, " + std::to_string(8 * ints) + "\nmovk " + list + ", "
-            + std::to_string((16 + floats) << 8) + ", lsl 48\n";
+        String list = "x" + std::to_string(ints < 8 ? ints : 12);
+        text += "add " + list + ", x9, " + std::to_string(8 * min(ints, 8) + stack) + "\nmovk " + list + ", "
+            + std::to_string((16 + min(floats, 8)) << 8) + ", lsl 48\n" + copy_stack("x10", list);
         String tail;
         String err = assemble_a64(text, code);
-        if (err.empty()) err = assemble_a64("nop\nstr xzr, [sp, 40]\nldp x29, x30, [sp], 384\nret\n", tail);
+        if (err.empty()) err = assemble_a64(String("nop\n") + (stack || ints >= 8 ? "mov sp, x29\n" : "") + "str xzr, [sp, 40]\nldp x29, x30, [sp], 384\nret\n", tail);
         if (!err.empty()) fatal(loc, "internal: the stub of a variadic function: {}", err);
         call_at = u32(code.size());
         code += StringView("\0\0\0\x94", 4); // bl f
         code += tail.substr(4);
         asm_lists_made_ = true;
+    } else if (stack || ints >= 8) {
+        String tail, list = ints < 8 ? "x" + std::to_string(ints) : "x12";
+        String err = assemble_a64("stp x29, x30, [sp, -16]!\nmov x29, sp\nadd x9, x29, 16\nadd " + list + ", x9, "
+                                  + std::to_string(stack) + "\n" + copy_stack("x9", list), code);
+        if (err.empty()) err = assemble_a64("nop\nmov sp, x29\nldp x29, x30, [sp], 16\nret\n", tail);
+        if (!err.empty()) fatal(loc, "internal: the stub of a variadic function: {}", err);
+        call_at = u32(code.size());
+        code += StringView("\0\0\0\x94", 4); // bl f
+        code += tail.substr(4);
     } else {
         for (u32 w : {0x910003E0u | u32(ints), 0x14000000u}) // mov xN, sp; b f
             for (int k = 0; k < 4; ++k) code += char(w >> (8 * k));
@@ -1326,21 +1477,25 @@ void Parser::define_asm_calls_by_id() {
     Vec<Func*> targets;
     for (usize k = 0; k < func_by_id_.size(); ++k) { // may grow: a function used here may take addresses
         Func* f = func_by_id_[k];
-        bool fits = !f->ty->variadic && !(f->cls && !f->is_static) && scalar(f->ty->base)
+        bool fits = !(f->cls && !f->is_static) && scalar(f->ty->base)
             && std::ranges::all_of(f->ty->params, scalar);
         if (fits) use(f);
-        targets.push_back(fits ? f : nullptr);
+        targets.push_back(fits ? f->ty->variadic ? asm_variadic_stub(f, asm_by_id_->loc) : f : nullptr);
         if (k + 1 == func_by_id_.size()) drain_lazy();
     }
-    String code = a64_call_by_id(usize(first_func_id) + targets.size());
-    usize table = code.size() - 4 * targets.size();
+    constexpr bool x64 = target_is_x64;
+    constexpr usize entry = x64 ? x64_by_id_entry_size : 4;
+    usize ids = usize(first_func_id) + targets.size();
+    String code = x64 ? x64_call_by_id(ids) : a64_call_by_id(ids);
+    usize table = code.size() - entry * targets.size();
     Vec<Program::AsmRef> refs;
     for (usize k = 0; k < targets.size(); ++k) {
         Func* f = targets[k];
         while (f && f->link) f = f->link;
         if (!f || !f->body) continue;
-        code.replace(table + 4 * k, 4, StringView("\0\0\0\x14", 4));
-        refs.push_back({f, nullptr, 0, u32(table + 4 * k), 'j'});
+        if (x64) code[table + entry * k] = char(0xE9);
+        else code.replace(table + entry * k, 4, StringView("\0\0\0\x14", 4));
+        refs.push_back({f, nullptr, 0, u32(table + entry * k + x64), 'j'});
     }
     lx_.strings.push_back(std::move(code));
     prog_.asm_refs[i64(lx_.strings.size() - 1)] = std::move(refs);
@@ -1356,6 +1511,10 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
     };
     SrcLoc where = af.loc;
     auto find_symbol = [&](const String& name, Target& t) {
+        if (auto n = asm_named_.find(name); n != asm_named_.end()) {
+            t.fn = n->second.first, t.var = n->second.second, t.c_fn = t.fn;
+            return true;
+        }
         u32 sym = interner().intern(name);
         need_decl(sym);
         if (auto d = af.data.find(name); d != af.data.end())
@@ -1372,10 +1531,16 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
         else return false;
         return true;
     };
+    auto in_library = [&](const String& name) { // a function that no C file names is left out until now
+        u32 sym = interner().intern(name);
+        return library_left_out(lx_.lib_load, sym) && demand_records(sym);
+    };
     auto target = [&](const String& name) {
         Target t;
         bool c_name = target_os_macos && name.size() > 1 && name[0] == '_'; // macOS: `_f` is C's `f`
         if (find_symbol(name, t) || (c_name && find_symbol(name.substr(1), t))) {}
+        else if ((in_library(name) && find_symbol(name, t))
+                 || (c_name && in_library(name.substr(1)) && find_symbol(name.substr(1), t))) {}
         else if (parse_setup.main_optional) {
             t.missing = true;
             prog_.asm_undefs.push_back(name);
@@ -1397,7 +1562,7 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
         if (t.c_fn && kind != 'j')
             fatal(where, "assembly: the address of function '{}' (FTLC function pointers are not code addresses: "
                   "asm may call a C function, not take its address)", name);
-        if (t.fn && kind != 'j' && kind != 'r')
+        if (t.fn && kind != 'j' && kind != 'r' && kind != 'P' && kind != 'L')
             fatal(where, "assembly: FTLC does not support the absolute address of code label '{}' of another file "
                   "(FTLC places each function itself)", name);
         if (t.var && kind == 'j') fatal(where, "assembly: a jump or call to data '{}'", name);
@@ -1416,6 +1581,30 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
                                       : "assembly: thread-local '%s' is addressed by its offset only ('%s@tpoff')",
                   name.c_str(), name.c_str());
     };
+    auto c_function = [&](const Target& t, const String& name) { // C's function, which assembly may define
+        if (!t.fn || t.c_fn) return t.fn;
+        const Entry* e = lookup(interner().intern(name));
+        return e && e->kind == EntryKind::Func ? static_cast<Func*>(e->p) : nullptr;
+    };
+    // C function pointers are ids. The instruction that takes a function's address loads the id instead.
+    auto address_as_id = [&](String& code, const AsmSymRef& r, Func* f) {
+        i64 id = func_id(f, visible_func_type(f));
+        auto at = [&](usize k) { return u32(u8(code[r.at + k])); };
+        auto put = [&](usize k, u64 v, usize n) { for (usize b = 0; b < n; ++b) code[r.at + k + b] = char(v >> (8 * b)); };
+        if (id > 0xFFFF || (r.addend && r.kind != 'r')) return false;
+        if constexpr (target_is_x64) {
+            if (r.kind == 'a' || r.kind == 'q') return put(0, u64(id), r.kind == 'a' ? 4 : 8), true;
+            if (r.kind != 'r' || r.at < 3 || at(usize(-2)) != 0x8D || (at(usize(-1)) & 0xC7) != 5 || (at(usize(-3)) & 0xFB) != 0x48)
+                return false;
+            put(usize(-3), 0x48 | (at(usize(-3)) >> 2 & 1), 1); // lea f(%rip), %r: mov $id, %r
+            u32 reg = at(usize(-1)) >> 3 & 7;
+            put(usize(-2), 0xC7, 1), put(usize(-1), 0xC0 | reg, 1), put(0, u64(id), 4);
+            return true;
+        }
+        u32 w = at(0) | at(1) << 8 | at(2) << 16 | at(3) << 24;
+        if (r.kind == 'P') return put(0, 0xD2800000u | u32(id) << 5 | (w & 31), 4), true; // adrp: movz
+        return r.kind == 'L' && (w & 0xFFC00000u) == 0x91000000u;                         // add: of 0
+    };
     if (af.host) {
         Vec<Program::AsmRef>& refs = prog_.asm_refs[i64(af.code)];
         for (const AsmSymRef& r : af.ext) {
@@ -1424,7 +1613,7 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
                 continue;
             }
             if (r.line < af.lines.size()) where = SrcLoc{af.lines[r.line], 1};
-            if (r.kind == 'i') { // arm64: a call through a register
+            if (r.kind == 'i') { // a call through a register
                 if (!asm_by_id_) {
                     asm_by_id_ = arena().make<Func>();
                     asm_by_id_->name = interner().intern("__ftl_asm_call_by_id");
@@ -1432,7 +1621,7 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
                     asm_by_id_->loc = where;
                     prog_.funcs.push_back(asm_by_id_);
                 }
-                refs.push_back({asm_by_id_, nullptr, r.addend * i64(a64_by_id_stub_size), r.at, 'j'});
+                refs.push_back({asm_by_id_, nullptr, r.addend * i64(target_is_x64 ? x64_by_id_stub_size : a64_by_id_stub_size), r.at, 'j'});
                 continue;
             }
             if (r.name.empty()) { // arm64: the page address of a label in this code
@@ -1441,6 +1630,12 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
             }
             Target t = target(r.name);
             if (t.missing) continue;
+            Func* c = r.kind == 'j' ? nullptr : c_function(t, r.name);
+            if (c && address_as_id(lx_.strings[af.code], r, c)) continue;
+            if (t.fn == af.host && (r.kind == 'a' || r.kind == 'q')) { // the absolute address of a label in this code
+                refs.push_back({nullptr, nullptr, r.addend + t.off, r.at, 'c'});
+                continue;
+            }
             check(t, r.kind, r.name);
             if (t.c_fn && t.fn->ty->variadic) t.fn = asm_variadic_stub(t.fn, where);
             refs.push_back({t.fn, t.var, r.addend + t.off, r.at, r.kind});
@@ -1451,17 +1646,47 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
         if (!d.in) continue;
         SrcLoc at{d.line, 1};
         where = at;
+        auto code = [&](Func* f, i64 addend, bool relative) {
+            d.in->relocs.push_back({u32(d.at), -1, nullptr, addend, f, relative, u8(d.width)});
+        };
+        auto here = af.labels.find(d.sym), other = af.labels.find(d.minus);
+        if (!d.minus.empty() && here != af.labels.end()) {
+            i64 v = i64(here->second) + d.addend;
+            if (other != af.labels.end()) {
+                v = (v - i64(other->second)) >> d.shift;
+                for (int k = 0; k < d.width; ++k) d.in->data[d.at + usize(k)] = u8(v >> (8 * k));
+                continue;
+            }
+            if (auto b = af.data.find(d.minus); b != af.data.end() && b->second.first == d.in && d.width >= 4 && !d.shift) {
+                code(af.host, v - i64(b->second.second), true);
+                continue;
+            }
+        }
         if (!d.minus.empty()) {
             auto a = af.data.find(d.sym), b = af.data.find(d.minus);
             if (a == af.data.end() || b == af.data.end() || a->second.first != b->second.first)
                 fatal(at, "assembly: '{}-{}' is not a difference of two labels of one data block", d.sym,
                       d.minus);
             i64 v = i64(a->second.second) - i64(b->second.second) + d.addend;
+            v >>= d.shift;
             for (int k = 0; k < d.width; ++k) d.in->data[d.at + usize(k)] = u8(v >> (8 * k));
             continue;
         }
-        Target t = target(d.sym);
+        Target t;
+        if (here != af.labels.end() && !asm_funcs_.contains(interner().intern(d.sym))) t.fn = af.host, t.off = i64(here->second);
+        else t = target(d.sym);
         if (t.missing) continue;
+        Func* c = c_function(t, d.sym);
+        if (c && d.width == 8 && !d.addend) {
+            i64 id = func_id(c, visible_func_type(c));
+            std::memcpy(d.in->data.data() + d.at, &id, 8);
+            continue;
+        }
+        if (t.fn && !t.c_fn && d.width == 8) {
+            if (t.fn != af.host && !contains(prog_.roots, t.fn)) prog_.roots.push_back(t.fn);
+            code(t.fn, t.off + d.addend, false);
+            continue;
+        }
         if (t.fn) fatal(at, "assembly: the address of code '{}' in data (FTLC function pointers are not code addresses)", d.sym);
         if (d.width != 8)
             fatal(at, "assembly: the address of '%s' needs 8 bytes (.quad), not %d", d.sym.c_str(), d.width);

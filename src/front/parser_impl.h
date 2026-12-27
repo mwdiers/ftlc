@@ -3152,7 +3152,7 @@ class Parser {
         int match = -1;
         i64 imm = 0;
         usize slot = 0;
-        String cc{};
+        String cc{}, sym{}; // sym: of an "i" operand that is an address
         bool abcd = false;
         bool raw = false, zero = false; // arm64: the bytes of a float or structure in an x register; a "Z" constant
         int top = 32;                   // arm64: only vector registers below this one
@@ -3179,8 +3179,10 @@ class Parser {
             i64 addend;
             int width;
             u32 line;
+            int shift = 0;
         };
         Vec<DataRef> data_refs;
+        UnorderedMap<String, usize> labels; // of the code
     };
     Vec<AsmFile> asm_files_;
     UnorderedMap<u32, Pair<usize, usize>> asm_funcs_;
@@ -3206,6 +3208,21 @@ class Parser {
     UnorderedMap<Func*, Func*> asm_wide_views_[2];
     static const usize* asm_code_of(Func* f, const UnorderedMap<Func*, usize>& of);
     Func* asm_view(Func* f, usize code, Type* fty);
+    struct AsmCall { // a call f(x, ...) of a function that assembly may define
+        Expr* call;
+        Func *in, *callee;
+        Vec<Expr*> args;
+        usize fixed;
+    };
+    Vec<AsmCall> asm_calls_;
+    void asm_variadic_calls();
+    void define_late_asm();
+    usize asm_resolved_ = 0;
+    bool asm_outline_ = false; // the asm statement names symbols: its code becomes a function
+    Func* asm_host_ = nullptr;
+    UnorderedMap<String, Pair<Func*, Var*>> asm_named_; // "i" operands
+    bool asm_symbol(Expr* e, String& name);
+    void asm_host(String code, Vec<AsmSymRef> refs, SrcLoc loc);
     u32 asm_label(u32 sym, SrcLoc loc) const {
         auto it = lx_.asm_labels.find(u64{sym} << 32 | loc.line);
         return it == lx_.asm_labels.end() || depth() != 0 || in_runtime() ? 0 : it->second;
