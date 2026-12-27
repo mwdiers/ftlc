@@ -6,6 +6,50 @@
 namespace Ftl {
 namespace {
 
+// The address of the argument that va_arg reads from `ap`, which it steps over, when assembly may have made the list
+// (rt/runtime/asm_args.c). Null for a type that every list has in its next 8 bytes.
+Expr* Parser::asm_va_arg(Expr* ap, Type* t, i64 step, bool by_ptr, SrcLoc loc) {
+    if (!asm_variadic_abi || in_runtime()) return nullptr;
+    const Type* elem = nullptr; // of a type that consists of up to 4 floating-point numbers or vectors
+    auto vector = [&](const Type* p) {
+        return (p->size == 8 || p->size == 16) && (is_intrinsic(p) || is_vec(const_cast<Type*>(p)));
+    };
+    auto uniform = [&](auto&& self, const Type* p) -> bool {
+        while (p->kind == TypeKind::Array) p = p->base;
+        if (p->is_float() || is_sf(p) || vector(p)) {
+            if (!elem) elem = p;
+            return elem->size == p->size && vector(elem) == vector(p);
+        }
+        return p->is_struct() && p->sd && !p->sd->fields.empty() && !is_i128(const_cast<Type*>(p))
+            && std::ranges::all_of(p->sd->fields, [&](const Field& f) { return !f.bit_width && self(self, f.ty); });
+    };
+    i64 size = t->size, floats = 0;
+    if (t->is_float()) size = t->alt == 1 && t->kind == TypeKind::Double ? 16 : 8, floats = size == 16 ? -1 : 1;
+    else if (uniform(uniform, t) && size <= 4 * i64(elem->size)) floats = size / i64(elem->size);
+    else if (!t->is_struct() && !t->is_class()) return nullptr;
+    bool wide = size == 16 && floats < 0 ? true : floats > 0 && !t->is_float() ? elem->size == 16 : t->align >= 16;
+    Expr* pre = nullptr;
+    Expr* list = bind_once(ap, pre, loc);
+    Var* old = new_temp(ptr(char_type), loc);
+    Var* at = new_temp(ptr(char_type), loc);
+    auto num = [&](i64 v) { return int_lit(v, int_type, loc); };
+    auto now = [&] { return cast(var_ref(old, loc), ptr(char_type)); };
+    pre = comma(pre, assign(var_ref(old, loc), cast(list, ptr(char_type))));
+    Expr* plain = by_ptr ? cast(deref(cast(now(), ptr(ptr(char_type))), loc), ptr(char_type)) : now();
+    auto pick = [&](Expr* found, Expr* simple) { // finish_gates keeps one of them
+        asm_va_args_.push_back(select(ptr(char_type), num(1), found, simple, loc));
+        return asm_va_args_.back();
+    };
+    wr_gate_.push_back(asm_lists());
+    Expr* found = rt_call("__ftl_asm_arg", {now(), num(size), num(floats), num(wide), num(by_ptr)}, loc);
+    Expr* next = rt_call("__ftl_asm_next", {now(), int_lit(step, long_type, loc)}, loc);
+    wr_gate_.pop_back();
+    pre = comma(pre, assign(var_ref(at, loc), pick(found, plain)));
+    Expr* step_over = binary(ExprKind::Add, now(), int_lit(step, long_type, loc), loc);
+    pre = comma(pre, assign(list, cast(pick(next, step_over), list->ty)));
+    return comma(pre, var_ref(at, loc));
+}
+
 const Entry* Parser::hook_entry(HookId h) {
     if (!hook(h)) return nullptr;
     if (pending(hook(h))) declare_pending(hook(h), 2);
@@ -4156,6 +4200,10 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         wr_seen_ = v->var;
         return int_lit(1, int_type, loc);
     }
+    if (nullary("__builtin_ftl_asm_lists")) {
+        wr_seen_ = asm_lists();
+        return int_lit(1, int_type, loc);
+    }
     if (nullary("__builtin_ftl_threads_used")) {
         thr_used_seen_ = true;
         return int_lit(1, int_type, loc);
@@ -4208,8 +4256,13 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         bool two = (is_sf(t) && t->size == 16) || is_i128(t);
         i64 step = two ? 16 : 8;
         if (!cxx() && t->is_struct() && t->size > 8) step = (t->size + 7) / 8 * 8;
-        Expr* bumped = compound_assign(ExprKind::Add, ap, int_lit(step, long_type), loc);
-        Expr* p = binary(ExprKind::Sub, bumped, int_lit(step, long_type), loc);
+        bool by_ptr = cxx() && t->is_class() && !(t->is_struct() && t->size <= 8) && !two;
+        Expr* p = asm_va_arg(ap, t, step, by_ptr, loc);
+        if (p && by_ptr) return deref(cast(p, ptr(t)), loc);
+        if (!p) {
+            Expr* bumped = compound_assign(ExprKind::Add, ap, int_lit(step, long_type), loc);
+            p = binary(ExprKind::Sub, bumped, int_lit(step, long_type), loc);
+        }
         if (t->is_float() && t->size == 4) return cast(pun(deref(cast(p, ptr(double_type)), loc)), t);
         if (two) {
             Var* tmp = new_temp(t, loc);

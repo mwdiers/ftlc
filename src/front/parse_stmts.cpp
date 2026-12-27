@@ -1254,15 +1254,40 @@ void Parser::define_asm_functions() {
 }
 
 // Apple's arm64 calls put the variable arguments on the stack, 8 bytes each. FTLC's variadic functions take a pointer to
-// just that as their last parameter, so a call from assembly only has to add it.
+// just that as their last parameter, so a call from assembly only has to add it. On Linux they are in registers first:
+// the stub saves those where rt/runtime/asm_args.c expects them.
 Func* Parser::asm_variadic_stub(Func* f, SrcLoc loc) {
     int ints = 0, floats = 0;
     for (const Type* p : f->ty->params) ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
     if (ints > 7 || floats > 8)
         fatal(loc, "assembly: a call of variadic function '{}' with more than 7 fixed parameters", interner().name(f->name));
     String code;
-    for (u32 w : {0x910003E0u | u32(ints), 0x14000000u}) // mov xN, sp; b f
-        for (int k = 0; k < 4; ++k) code += char(w >> (8 * k));
+    u32 call_at = 4;
+    if constexpr (asm_variadic_abi) {
+        String text = "stp x29, x30, [sp, -384]!\nmov x29, sp\n";
+        for (int k = 0; k < 8; k += 2) {
+            String k0 = std::to_string(k), k1 = std::to_string(k + 1);
+            text += "stp q" + k0 + ", q" + k1 + ", [sp, " + std::to_string(176 + 16 * k) + "]\n";
+            text += "stp x" + k0 + ", x" + k1 + ", [sp, " + std::to_string(320 + 8 * k) + "]\n";
+        }
+        text += "add x9, sp, 320\nadd x10, sp, 384\nstp x10, x9, [sp, 24]\n"
+                "movz x11, 0x7c15\nmovk x11, 0x7f4a, lsl 16\nmovk x11, 0x79b9, lsl 32\nmovk x11, 0x9e37, lsl 48\n"
+                "eor x11, x11, x9\nstr x11, [sp, 40]\nstr x11, [sp, 312]\n";
+        String list = "x" + std::to_string(ints);
+        text += "add " + list + ", x9, " + std::to_string(8 * ints) + "\nmovk " + list + ", "
+            + std::to_string((16 + floats) << 8) + ", lsl 48\n";
+        String tail;
+        String err = assemble_a64(text, code);
+        if (err.empty()) err = assemble_a64("nop\nstr xzr, [sp, 40]\nldp x29, x30, [sp], 384\nret\n", tail);
+        if (!err.empty()) fatal(loc, "internal: the stub of a variadic function: {}", err);
+        call_at = u32(code.size());
+        code += StringView("\0\0\0\x94", 4); // bl f
+        code += tail.substr(4);
+        asm_lists_made_ = true;
+    } else {
+        for (u32 w : {0x910003E0u | u32(ints), 0x14000000u}) // mov xN, sp; b f
+            for (int k = 0; k < 4; ++k) code += char(w >> (8 * k));
+    }
     lx_.strings.push_back(std::move(code));
     usize s = lx_.strings.size() - 1;
     Func* stub = arena().make<Func>();
@@ -1271,7 +1296,7 @@ Func* Parser::asm_variadic_stub(Func* f, SrcLoc loc) {
     stub->loc = loc;
     stub->body = asm_defined_body(stub, s);
     prog_.funcs.push_back(stub);
-    prog_.asm_refs[i64(s)].push_back({f, nullptr, 0, 4, 'j'});
+    prog_.asm_refs[i64(s)].push_back({f, nullptr, 0, call_at, 'j'});
     return stub;
 }
 
@@ -1358,7 +1383,7 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
             fatal(where, "assembly: FTLC does not support the absolute address of code label '{}' of another file "
                   "(FTLC places each function itself)", name);
         if (t.var && kind == 'j') fatal(where, "assembly: a jump or call to data '{}'", name);
-        if (t.c_fn && t.fn->ty->variadic && !(arch_info.arch == Arch::A64 && target_os_macos))
+        if (t.c_fn && t.fn->ty->variadic && !(arch_info.arch == Arch::A64 && (target_os_macos || target_os_linux)))
             fatal(where, "assembly: a call of variadic function '{}' (FTLC passes the extra arguments its own way, "
                   "not in SysV's registers)", name);
         auto scalar = [](const Type* p) {

@@ -4085,6 +4085,12 @@ class Parser {
         return f->ty->variadic && (!f->cls || !f->runtime);
     }
     Vec<Expr*> pack_varargs(Vec<Expr*> args, usize fixed, SrcLoc loc);
+    static constexpr bool asm_variadic_abi = arch_info.arch == Arch::A64 && target_os_linux;
+    Var* asm_lists_ = nullptr;
+    bool asm_lists_made_ = false;
+    Vec<Expr*> asm_va_args_;
+    Var* asm_lists() { return asm_lists_ ? asm_lists_ : asm_lists_ = arena().make<Var>(); } // stands for the gate
+    Expr* asm_va_arg(Expr* ap, Type* t, i64 step, bool by_ptr, SrcLoc loc);
     Expr* rt_call(StringView name, Vec<Expr*> args, SrcLoc loc) { return call(rt(name), std::move(args), loc); }
     Expr* rt_call(HookId h, Vec<Expr*> args, SrcLoc loc) { return call(rt(h), std::move(args), loc); }
     Expr* ref_bind_addr(Expr* e, Type* rt = nullptr);
@@ -4201,7 +4207,10 @@ class Parser {
         Var* v;
     };
     Vec<WrGated> wr_gated_;
-    bool wr_open(const Var* v) const { return unit_langs_ || v->written || v->addr_taken || v->has_init; }
+    bool wr_open(const Var* v) const {
+        if (v == asm_lists_) return asm_lists_made_;
+        return unit_langs_ || v->written || v->addr_taken || v->has_init;
+    }
     void empty_if(Stmt* s);
     void finish_gates();
     Expr* sf_const(Type* t, SfBits b, SrcLoc loc);
