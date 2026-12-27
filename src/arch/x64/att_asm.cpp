@@ -1741,6 +1741,7 @@ struct GasExpander {
     int depth = 0;
     String macro_name, irp_param;
     Vec<String> body, irp_values;
+    UnorderedMap<String, String> late; // names of .set, for what came before it
     i64 rept = 0;
     usize expansions = 0, counter = 0;
     usize repeated = 0;
@@ -1776,6 +1777,79 @@ struct GasExpander {
             k = e;
         }
         return r;
+    }
+    // Compilers write .set after the code that uses the name: `.set .LC7,.LC5+12`, or `.set alias,function` for a second
+    // global name. The first is replaced by its value, the second becomes a label.
+    void set_late(String& text) const {
+        struct Alias {
+            String base;
+            i64 off = 0;
+            bool exported = false;
+        };
+        UnorderedMap<String, Alias> names;
+        for (auto& [name, value] : late) {
+            if (labels.contains(name) || name == ".") continue;
+            Alias a{value};
+            usize k = value.find_first_of("+-", 1);
+            if (!asm_number(value, a.off)) {
+                a.base = String(asm_trim(StringView(value).substr(0, k)));
+                if (k != String::npos && !asm_number(StringView(value).substr(k + (value[k] == '+')), a.off)) continue;
+                if (a.base.empty() || !std::ranges::all_of(a.base, word_char)) continue;
+            } else a.base.clear();
+            names[name] = a;
+        }
+        if (names.empty()) return;
+        UnorderedMap<String, String> extra; // the exported names of a label
+        for (StringView l : asm_split(text, '\n'))
+            for (StringView st : asm_split(l, ';')) {
+                usize sp = (st = asm_trim(st)).find_first_of(" \t");
+                StringView d = st.substr(0, sp);
+                if (sp == StringView::npos || (d != ".globl" && d != ".global" && d != ".weak")) continue;
+                for (StringView n : asm_split(st.substr(sp), ',')) {
+                    auto it = names.find(String(asm_trim(n)));
+                    if (it == names.end() || it->second.off || !labels.contains(it->second.base)) continue;
+                    if (!exchange(it->second.exported, true)) extra[it->second.base] += "; " + it->first + ":";
+                }
+            }
+        String r;
+        bool start = true; // of a statement
+        for (usize k = 0; k < text.size();) {
+            char c = text[k];
+            if (c == '"') {
+                usize e = k + 1;
+                while (e < text.size() && text[e] != '"') e += text[e] == '\\' ? 2 : 1;
+                e = min(e + 1, text.size());
+                r.append(text, k, e - k), k = e, start = false;
+                continue;
+            }
+            usize e = k;
+            while (e < text.size() && word_char(text[e])) ++e;
+            if (e == k) {
+                start = c == '\n' || c == ';' || (start && (c == ' ' || c == '\t'));
+                r += text[k++];
+                continue;
+            }
+            String w = text.substr(k, e - k);
+            bool label = start && e < text.size() && text[e] == ':';
+            auto it = label || start || (k && text[k - 1] == '%') ? names.end() : names.find(w);
+            if (it != names.end() && !it->second.exported) {
+                i64 off = it->second.off, more = 0;
+                usize n = e + 1;
+                while (n < text.size() && std::isalnum(u8(text[n]))) ++n;
+                if (e < text.size() && (text[e] == '+' || text[e] == '-')
+                    && asm_number(StringView(text).substr(e + (text[e] == '+'), n - e - (text[e] == '+')), more))
+                    off += more, e = n;
+                const String& base = it->second.base;
+                w = base.empty() ? std::to_string(off) : off ? base + (off > 0 ? "+" : "") + std::to_string(off) : base;
+            }
+            r += w, k = e;
+            if (label) {
+                r += text[k++];
+                if (auto x = extra.find(w); x != extra.end()) r += x->second + "; ";
+            }
+            start = false;
+        }
+        text = std::move(r);
     }
     // The .req names among the operands: `dst`, and `dst.16b` of a vector register.
     String with_regs(StringView s) const {
@@ -1958,6 +2032,7 @@ struct GasExpander {
             i64 n = 0;
             String text = substitute(asm_trim(v));
             bool expr = text.find_first_of("+-*/") != String::npos;
+            late[name] = asm_number(text, n) ? std::to_string(n) : text;
             values[name] = asm_number(text, n) ? std::to_string(n) : expr ? "(" + text + ")" : text;
             return;
         }
@@ -2072,6 +2147,7 @@ String asm_expand(StringView text, String& out, usize* err_line) {
     if (g.err.empty() && (g.depth || !g.conds.empty()))
         g.err = g.depth ? "a '.macro', '.rept' or '.irp' without its end" : "an '.if' without '.endif'";
     if (err_line) *err_line = n - 1;
+    if (g.err.empty() && !g.late.empty()) g.set_late(out);
     if (out.contains('\'')) out = character_numbers(out);
     return g.err;
 }

@@ -5293,7 +5293,7 @@ void Parser::file_scope_asm() {
     };
     auto is_data = [](StringView d) {
         return asm_data_width(d) || d == ".zero" || d == ".space" || d == ".skip" || d == ".ascii" || d == ".asciz"
-            || d == ".string" || d == ".incbin" || d == ".fill" || d == ".comm" || d == ".lcomm" || d == ".double" || d == ".float";
+            || d == ".string" || d == ".base64" || d == ".incbin" || d == ".fill" || d == ".comm" || d == ".lcomm" || d == ".double" || d == ".float";
     };
     auto set_section = [&](Sec s) {
         flush();
@@ -5380,7 +5380,7 @@ void Parser::file_scope_asm() {
         if (dir == ".ftl_assembly_file" || dir == ".global" || dir == ".globl" || dir == ".type" || dir == ".size"
             || dir == ".local" || dir == ".symver" || dir.starts_with(".cfi_") || dir == ".file" || dir == ".loc"
             || dir == ".ident" || dir == ".hidden" || dir == ".private_extern" || dir == ".internal" || dir == ".protected" || dir == ".weak"
-            || dir == ".extern" || dir == ".att_syntax" || dir == ".code64" || sec == Skip) {
+            || dir == ".extern" || dir == ".prefalign" || dir == ".addrsig" || dir == ".addrsig_sym" || dir == ".att_syntax" || dir == ".code64" || sec == Skip) {
             continue;
         }
         if (dir == ".intel_syntax") fatal_unsupported(loc, Unsupported::intel_syntax);
@@ -5474,11 +5474,23 @@ void Parser::file_scope_asm() {
             u64 v = a.size() > (fill ? 2u : 1u) ? number(a[fill ? 2 : 1]) : 0;
             for (u64 k = 0; k < n; ++k)
                 for (u64 b = 0; b < size; ++b) bytes.push_back(u8(v >> (8 * b)));
-        } else if (dir == ".ascii" || dir == ".asciz" || dir == ".string") {
+        } else if (dir == ".ascii" || dir == ".asciz" || dir == ".string" || dir == ".base64") {
             for (StringView rest = arg;;) {
                 String str = quoted(rest);
+                if (dir == ".base64") {
+                    String text = exchange(str, {});
+                    while (text.ends_with('=')) text.pop_back();
+                    u32 v = 0;
+                    int bits = 0;
+                    for (char c : text) {
+                        usize k = StringView("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/").find(c);
+                        if (k == StringView::npos) fatal(loc, "file-scope asm: '{}' in '.base64' is not base64", text);
+                        v = v << 6 | u32(k), bits += 6;
+                        if (bits >= 8) bits -= 8, str += char(v >> bits);
+                    }
+                }
                 bytes.insert(bytes.end(), str.begin(), str.end());
-                if (dir != ".ascii") bytes.push_back(0);
+                if (dir != ".ascii" && dir != ".base64") bytes.push_back(0);
                 if ((rest = trim(rest)).empty()) break;
                 if (rest[0] != ',')
                     fatal(loc, "file-scope asm: '{}' after a string", rest);

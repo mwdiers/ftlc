@@ -1372,10 +1372,16 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
         else return false;
         return true;
     };
+    auto in_library = [&](const String& name) { // a function that no C file names is left out until now
+        u32 sym = interner().intern(name);
+        return library_left_out(lx_.lib_load, sym) && demand_records(sym);
+    };
     auto target = [&](const String& name) {
         Target t;
         bool c_name = target_os_macos && name.size() > 1 && name[0] == '_'; // macOS: `_f` is C's `f`
         if (find_symbol(name, t) || (c_name && find_symbol(name.substr(1), t))) {}
+        else if ((in_library(name) && find_symbol(name, t))
+                 || (c_name && in_library(name.substr(1)) && find_symbol(name.substr(1), t))) {}
         else if (parse_setup.main_optional) {
             t.missing = true;
             prog_.asm_undefs.push_back(name);
