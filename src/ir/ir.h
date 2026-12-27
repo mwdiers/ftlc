@@ -751,6 +751,14 @@ struct Global {
         i32 string_index;
         i32 global_index = -1;
         i64 addend = 0;
+        const Function* code = nullptr; // see Var::Reloc
+        bool relative = false;
+        u8 width = 8;
+        // The address of code that was left out is 0.
+        void put_code(u8* at, u64 text, u64 object) const {
+            u64 v = code->text_pos < 0 ? 0 : text + u64(code->text_pos) + u64(addend) - (relative ? object : 0);
+            for (u32 k = 0; k < width; ++k) at[k] = u8(v >> (8 * k));
+        }
     };
     Vec<Reloc> relocs;
 };

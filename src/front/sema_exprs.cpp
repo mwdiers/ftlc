@@ -275,7 +275,11 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
-    if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
+    if (packs_varargs(f) && !unevaluated()) {
+        Vec<Expr*> given = f->runtime || f->body ? Vec<Expr*>{} : args;
+        args = pack_varargs(std::move(args), ps.size(), loc);
+        if (!f->runtime && !f->body && fn_) asm_calls_.push_back({e, fn_, f, std::move(given), ps.size()});
+    }
     if (e->b && !temps_.empty()) {
         note_exc_first();
         usize outer = 0, from = 0;

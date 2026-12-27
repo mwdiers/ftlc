@@ -8,7 +8,8 @@ namespace Ftl {
 // Assembles AArch64 GNU assembler text, one statement a line. The arguments are those of assemble_att.
 // Undefined b/bl targets go to `ext` with kind 'j'.
 String assemble_a64(StringView text, String& out, Vec<AsmSymRef>* ext = nullptr,
-                    Vec<Pair<String, usize>>* labels = nullptr, usize* align = nullptr, usize* failed_line = nullptr);
+                    Vec<Pair<String, usize>>* labels = nullptr, usize* align = nullptr, usize* failed_line = nullptr,
+                    const UnorderedSet<String>* exported = nullptr);
 // 'i': `blr` or `br` through register `addend`, which may hold a function pointer: a `bl` or `b` to the register's stub
 constexpr usize a64_by_id_stub_size = 28;
 String a64_call_by_id(usize ids);

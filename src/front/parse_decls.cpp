@@ -5050,8 +5050,9 @@ static void c_symbol_names(String& text) {
     for (StringView line : asm_split(text, '\n'))
         for (StringView l : asm_split(line, ';')) { // an expanded macro stays on one line
             l = asm_trim(l);
-            if (!l.starts_with(".globl ") && !l.starts_with(".global ") && !l.starts_with(".private_extern ")) continue;
-            for (StringView n : asm_split(l.substr(l.find(' ')), ','))
+            usize sp = min(l.find_first_of(" \t"), l.size());
+            if (StringView d = l.substr(0, sp); d != ".globl" && d != ".global" && d != ".private_extern") continue;
+            for (StringView n : asm_split(l.substr(sp), ','))
                 if (n = asm_trim(n); n.size() > 1 && n[0] == '_') exported.insert(String(n));
         }
     if (exported.empty()) return;
@@ -5244,7 +5245,9 @@ void Parser::file_scope_asm() {
             usize e = v.find(',');
             StringView one = trim(v.substr(0, e));
             i64 x = 0;
-            if (!asm_number(one, x)) {
+            if (AsmDifference d; !asm_number(one, x) && asm_difference(one, d)) {
+                af.data_refs.push_back({nullptr, bytes.size(), d.plus, d.minus, d.add, width, loc.line, d.shift});
+            } else if (!asm_number(one, x)) {
                 AsmFile::DataRef r{nullptr, bytes.size(), "", "", 0, width, loc.line};
                 usize m = one.find('-', 1), p = one.find('+', 1);
                 r.sym = String(trim(one.substr(0, min(m, p))));
@@ -5343,7 +5346,7 @@ void Parser::file_scope_asm() {
             continue;
         }
         if (dir == ".data" || dir == ".rodata" || dir == ".bss"
-            || (arch_info.arch == Arch::A64 && (dir == ".const_data" || dir == ".const"))) {
+            || (arch_info.arch == Arch::A64 && (dir == ".const_data" || dir == ".const" || dir == ".cstring" || dir.starts_with(".literal")))) {
             set_section(Data);
             continue;
         }
@@ -5363,6 +5366,11 @@ void Parser::file_scope_asm() {
                 }
                 return false;
             };
+            if (sn.starts_with("__")) { // Mach-O: segment,section,type,attributes
+                StringView rest = arg.substr(min(arg.find(','), arg.size() - 1) + 1), sect = trim(rest.substr(0, rest.find(',')));
+                set_section(sn == "__DWARF" || sn == "__LD" ? Skip : sect == "__text" || arg.contains("pure_instructions") ? Text : Data);
+                continue;
+            }
             set_section(sn.starts_with(".note") || sn.starts_with(".comment") || sn.starts_with(".debug") || sn.starts_with(".eh_frame")
                                 || (sn.starts_with(".gnu") && !sn.starts_with(".gnu.linkonce"))
                                 || (sn == ".discard" && !defines_label(all.substr(0, all.find(".popsection"))))
@@ -5380,7 +5388,7 @@ void Parser::file_scope_asm() {
         if (dir == ".ftl_assembly_file" || dir == ".global" || dir == ".globl" || dir == ".type" || dir == ".size"
             || dir == ".local" || dir == ".symver" || dir.starts_with(".cfi_") || dir == ".file" || dir == ".loc"
             || dir == ".ident" || dir == ".hidden" || dir == ".private_extern" || dir == ".internal" || dir == ".protected" || dir == ".weak"
-            || dir == ".extern" || dir == ".prefalign" || dir == ".addrsig" || dir == ".addrsig_sym" || dir == ".att_syntax" || dir == ".code64" || sec == Skip) {
+            || dir == ".extern" || dir == ".build_version" || dir == ".subsections_via_symbols" || dir == ".loh" || dir == ".prefalign" || dir.starts_with(".aeabi_") || dir == ".addrsig" || dir == ".addrsig_sym" || dir == ".att_syntax" || dir == ".code64" || sec == Skip) {
             continue;
         }
         if (dir == ".intel_syntax") fatal_unsupported(loc, Unsupported::intel_syntax);
@@ -5392,6 +5400,7 @@ void Parser::file_scope_asm() {
                 else data_label(l);
         }
         Sec now = sec == Unset ? unset_as : sec;
+        if (now == Text && dir == ".zerofill") now = Data;
         bool code_bytes = now == Text && is_data(dir) && !asm_data_width(dir) && dir != ".incbin" && dir != ".comm"
                        && dir != ".lcomm";
         if (now == Text && !code_bytes && dir != ".comm" && dir != ".lcomm") {
@@ -5421,6 +5430,15 @@ void Parser::file_scope_asm() {
             } else {
                 align = max(align, a);
             }
+        } else if (dir == ".zerofill") { // segment,section,name,size,log2 alignment
+            Vec<StringView> a = asm_split(arg, ',');
+            if (a.size() < 4) fatal(loc, "file-scope asm: '{}' needs a section, a name and a size", dir);
+            flush();
+            name = String(trim(a[2]));
+            align = a.size() > 4 ? u32{1} << min<u64>(number(a[4]), 12) : 1;
+            block_labels.push_back({name, 0});
+            bytes.resize(size_arg(a[3]));
+            flush();
         } else if (dir == ".comm" || dir == ".lcomm") {
             Vec<StringView> a = asm_split(arg, ',');
             if (a.size() < 2)
@@ -5513,9 +5531,11 @@ void Parser::file_scope_asm() {
     if constexpr (!target_is_x64 && !a64)
         fatal(loc, "file-scope asm functions for target {} are not supported by FTLC yet", target_name());
     String out;
+    UnorderedSet<String> exported;
+    for (const String& n : globals) exported.insert(n);
     Vec<Pair<String, usize>> labels;
     usize code_align = 1, failed = 0;
-    if (String err = (a64 ? assemble_a64 : assemble_att)(code, out, &af.ext, &labels, &code_align, &failed); !err.empty())
+    if (String err = (a64 ? assemble_a64 : assemble_att)(code, out, &af.ext, &labels, &code_align, &failed, &exported); !err.empty())
         fatal(SrcLoc{code_lines[min(failed, code_lines.size() - 1)], 1},
               "cannot assemble this file-scope asm: {}", err);
     if constexpr (a64) out += StringView("\0\0\x20\xD4", 4);
@@ -5528,6 +5548,7 @@ void Parser::file_scope_asm() {
     af.host->loc = loc;
     prog_.funcs.push_back(af.host);
     if (code_align > 16) prog_.fn_align[af.host] = u32(code_align);
+    for (const auto& [l, pos] : labels) af.labels[l] = pos;
     for (const auto& [l, pos] : labels)
         if (visible(l)) {
             u32 s = interner().intern(l);

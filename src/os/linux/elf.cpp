@@ -260,6 +260,10 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         const auto& g = m.globals[i];
         if (g.zero || !glob_live[i]) continue;
         for (auto& r : g.relocs) {
+            if (r.code) {
+                r.put_code(image_at(glob_addr[i]) + r.offset, image_base + text_off, glob_addr[i]);
+                continue;
+            }
             u64 v = (r.global_index >= 0 ? glob_addr[r.global_index] : str_addr[r.string_index])
                 + u64(r.addend);
             std::memcpy(image_at(glob_addr[i]) + r.offset, &v, 8);
