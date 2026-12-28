@@ -343,6 +343,12 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             simplify(f);
             eliminate_dead_code(f);
         }
+        if (level >= 3 && GATED(loops, split_loop_states(f))) {
+            checked_dominance(f, "loop states");
+            clean();
+            local_value_numbering(m, f);
+            eliminate_dead_code(f);
+        }
         if (sroa(f, {.scalars = promote_vector_buffers(f)})) {
             eliminate_dead_code(f);
             local_value_numbering(m, f);
@@ -545,6 +551,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (tables && fold_unwritten_loads(m, f)) simplify(f), eliminate_dead_code(f);
         if constexpr (lowers_target_ops)
             if (lower_target_ops(f)) simplify(f), eliminate_dead_code(f);
+        if (GATED(loops, address_by_counters(f))) eliminate_dead_code(f);
         canonicalize_constants(f);
         if (reload_constant_loads(m, f)) eliminate_dead_code(f);
         sink_into_arms(f);
