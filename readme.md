@@ -7,8 +7,8 @@ FTLC is a fast C23 and C++23 compiler with its own runtime and library.
   Windows and WebAssembly (WASI).
 - Optimizes by default and compiles on all cores, direct to machine code.
 - Clear diagnostics with auto-fixes, built-in lints, and JSON form for tools.
-- Make it your own: [plugins](docs/plugins.md) fuse into the compiler and run at native speed.
-  They can read files, check types, generate code, and add syntax and errors of their own.
+- Make it your own: [plugins](docs/plugins.md) run your code inside the compiler, at native speed. A query, a
+  grammar, a schema or a script becomes checked C++ before the optimizer sees it, so it costs nothing at run time.
 
 ## Install
 
