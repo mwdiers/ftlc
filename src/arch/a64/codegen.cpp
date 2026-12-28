@@ -2161,6 +2161,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     // A vector without a location is a constant, or was never set on this path.
     void made_vector(const Inst* v, u32 r) {
+        if (v->op == Op::Const && v->imm != 0) { // a number in the lower half
+            a_.mov_imm(1, S1, u64(v->imm));
+            return a_.ins(fmov_from_gpr(1, r, S1));
+        }
         u32 insn = movi_vconst_insn(v);
         a_.ins(insn ? insn | r : vmovi_zero(r));
     }
