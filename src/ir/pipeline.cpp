@@ -471,6 +471,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (target_has_x86_vector_ops && GATED(floats, slp_vectorize_f32x4(m, f)))
             eliminate_dead_code(f), checked_dominance(f, "slp f32x4");
         if (target_has_x86_vector_ops && slp_vectorize_int(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp int");
+        if constexpr (arch_info.arch == Arch::A64)
+            if (vectorize_rows_neon(m, f)) checked_dominance(f, "neon rows");
         if (split_combined_stores(f)) eliminate_dead_code(f);
         if (split_reloaded_copies(f)) eliminate_dead_code(f);
         if (vector_word_loads(f)) eliminate_dead_code(f);

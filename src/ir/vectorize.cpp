@@ -12,26 +12,6 @@ namespace {
 
 constexpr int unroll = 2;
 
-static const Inst* object_root(const Function& f, const Inst* p) {
-    auto scaled = [](const Inst* x) { return (x->op == Op::Shl || x->op == Op::Mul) && x->ops[1]->is_const(); };
-    for (int k = 0; k < 4; ++k) {
-        p = base_offset(p, false).base;
-        if (p->op != Op::Add || p->ty != Ty::I64 || p->int_addr) break;
-        if (scaled(p->ops[1]) && !scaled(p->ops[0])) p = p->ops[0];
-        else if (scaled(p->ops[0]) && !scaled(p->ops[1])) p = p->ops[1];
-        else break;
-    }
-    if (p->op == Op::Arg) return usize(p->imm) < f.restrict_params.size() && f.restrict_params[p->imm] ? p : nullptr;
-    return p->op == Op::Alloca || p->op == Op::GlobalAddr || p->op == Op::StrAddr ? p : nullptr;
-}
-static bool distinct_objects(const Function& f, const Inst* a, const Inst* b) {
-    const Inst* x = object_root(f, a);
-    const Inst* y = object_root(f, b);
-    if (!x || !y) return false;
-    if (x->op == Op::Alloca || y->op == Op::Alloca || x->op == Op::Arg || y->op == Op::Arg) return x != y;
-    return x->op != y->op || x->imm != y->imm;
-}
-
 static void merge_live_outs(Function& f, Block* b, Block* exit, const Vec<Inst*>& upd, const Vec<Inst*>& folded) {
     Vec<Inst*> phi(upd.size(), nullptr);
     auto index = [&](const Inst* o) { return usize(find(upd, o) - upd.begin()); };
@@ -5056,12 +5036,17 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
         };
         if (none_of(f.blocks, [&](const Block* b) {
                 return any_of(b->succs, [&](const Block* s) {
-                    return s->rpo <= b->rpo && (s == b || (s->preds.size() == 2 && near(s, b)));
+                    return s->rpo <= b->rpo
+                        && (s == b || (s->preds.size() == 2 && (arch_info.arch == Arch::A64 || near(s, b))));
                 });
             }))
             return false;
     }
-    if constexpr (!target_has_x86_vector_ops) return FloatVectorizer(f, false, false, false).run();
+    if constexpr (!target_has_x86_vector_ops) {
+        bool changed = FloatVectorizer(f, false, false, false).run();
+        if constexpr (arch_info.arch == Arch::A64) changed |= vectorize_loops_neon(f);
+        return changed;
+    }
     i32 id0 = f.next_id;
     Vec<Narrowed> narrowed;
     narrow_truncated_arith(f, narrowed);

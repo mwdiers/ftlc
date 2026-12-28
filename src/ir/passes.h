@@ -95,6 +95,8 @@ bool widen_counted_extensions(Function& f);
 }
 bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false, bool size = false);
 bool vectorize_byte_row(Function& f, Block* b);
+bool vectorize_loops_neon(Function& f);
+bool vectorize_rows_neon(const Module& m, Function& f);
 bool align_fill_loops(Function& f);
 bool slp_vectorize(const Module& m, Function& f);
 bool slp_vectorize_int(const Module& m, Function& f);
