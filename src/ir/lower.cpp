@@ -2230,7 +2230,7 @@ class Lowerer {
             Inst* r = ops[0];
             if (arm_form(op) != ArmForm::Copy) {
                 r = emit(Op::VOp, Ty::V128, {});
-                r->ops.assign(ops.begin(), ops.end());
+                set_operands(r, ops.begin(), ops.end());
                 r->imm = op;
             }
             neon_store(d, r, pointee(args[1]));
@@ -2253,7 +2253,7 @@ class Lowerer {
             u32 bytes = arm_reg_bytes(op);
             for (u32 k = 0; k < arm_count(op); ++k) ops.push_back(neon_load(k ? offset(v, k * bytes) : v, bytes));
             Inst* r = emit(Op::VMem, Ty::None, {});
-            r->ops.assign(ops.begin(), ops.end());
+            set_operands(r, ops.begin(), ops.end());
             r->imm = op;
             return r;
         }

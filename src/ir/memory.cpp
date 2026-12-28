@@ -2092,7 +2092,7 @@ bool vector_word_loads(Function& f) {
         if (moves(i) && i->ty == Ty::F64 && state[i->ops[0]->id] == 1) rep.set(i, i->ops[0]), any = true;
     if (any) rep.apply(f, true);
     for (Inst* i : insts_of(f))
-        if (usize(i->id) < state.size() && word(i) && state[i->id] == 1) i->ty = i->mem = Ty::F64;
+        if (usize(i->id) < state.size() && word(i) && state[i->id] == 1) i->mem = Ty::F64, set_ty(i, Ty::F64);
     return true;
 }
 
@@ -2254,7 +2254,7 @@ bool vector_lane_accesses(const Module& m, Function& f) {
             if (target_has_neon && fp && j == 0) {
                 Inst* e = b.make(Op::Bitcast, i->mem, {c});
                 rep.set(i, i->ty == i->mem ? e : b.make(Op::FExt, i->ty, {e}));
-                i->dead = any = true;
+                kill(i), any = true;
                 continue;
             }
             Inst* e = b.make(Op::VToInt, it, {c});

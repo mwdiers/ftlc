@@ -1462,7 +1462,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (i->op == Op::Store && (i->mem == Ty::F64 || i->mem == Ty::F32)
                     && i->ops[1]->op == Op::Bitcast && i->ops[1]->ty == i->mem
                     && is_vec_ty(i->ops[1]->ops[0]->ty)) {
-                    i->ops[1] = i->ops[1]->ops[0];
+                    set_operand(i, 1, i->ops[1]->ops[0]);
                     continue;
                 }
                 if (i->op != Op::VOp) continue;
@@ -1470,26 +1470,26 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 u32 insn = arm_insn(i->imm);
                 if (mode == ArmForm::Tied && insn == 0x2EA08000u && i->ops.size() == 3) {
                     if (Inst* a = is_ext8(i->ops[1]), *c = is_ext8(i->ops[2]); a && c) {
-                        i->ops[1] = a;
-                        i->ops[2] = c;
-                        i->imm = arm_imm(ArmForm::Tied, 0x6EA08000);
+                        set_operand(i, 1, a);
+                        set_operand(i, 2, c);
+                        set_imm(i, arm_imm(ArmForm::Tied, 0x6EA08000));
                     }
                 } else if (mode == ArmForm::Tied && insn == 0x6E180400u && i->ops.size() >= 2) {
                     Inst* a = is_ext8(i->ops[0]), *c = is_ext8(i->ops[1]);
                     if (a && c) {
-                        i->ops.resize(2);
-                        i->ops[0] = a;
-                        i->ops[1] = c;
-                        i->imm = arm_imm(ArmForm::Binary, 0x4EC07800); // zip2.2d
+                        truncate_operands(i, 2);
+                        set_operand(i, 0, a);
+                        set_operand(i, 1, c);
+                        set_imm(i, arm_imm(ArmForm::Binary, 0x4EC07800)); // zip2.2d
                     } else if (!a && !c) {
-                        i->ops.resize(2);
+                        truncate_operands(i, 2);
                         Inst* hi = i->ops[1];
                         if (hi->op == Op::Bitcast && hi->ops[0]->op == Op::Bitcast) hi = hi->ops[0];
                         if (hi->op == Op::Bitcast && hi->ops[0]->ty == Ty::I64) {
-                            i->ops[1] = hi->ops[0];
-                            i->imm = arm_imm(ArmForm::InsertGpr, 0x4E181C00); // ins.d vd[1], xn
+                            set_operand(i, 1, hi->ops[0]);
+                            set_imm(i, arm_imm(ArmForm::InsertGpr, 0x4E181C00)); // ins.d vd[1], xn
                         } else {
-                            i->imm = arm_imm(ArmForm::Binary, 0x4EC03800); // zip1.2d
+                            set_imm(i, arm_imm(ArmForm::Binary, 0x4EC03800)); // zip1.2d
                         }
                     }
                 } else if (mode == ArmForm::Tied && insn == 0x6F384400u && i->ops.size() >= 2) {
@@ -1512,10 +1512,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
                             chain_.assign(n, false);
                             alloca_off_.assign(n, 0);
                         }
-                        i->ops.resize(2);
-                        i->ops[0] = shl->ops[0];
-                        i->ops[1] = rot8_mask;
-                        i->imm = arm_imm(ArmForm::Binary, 0x4E000000); // tbl.16b
+                        truncate_operands(i, 2);
+                        set_operand(i, 0, shl->ops[0]);
+                        set_operand(i, 1, rot8_mask);
+                        set_imm(i, arm_imm(ArmForm::Binary, 0x4E000000)); // tbl.16b
                     }
                 } else if (target_os_macos && mode == ArmForm::Binary && insn == 0x6E201C00u && i->ops.size() == 2) {
                     // Fold eor(eor(a, b), c) -> eor3.16b (FEAT_SHA3, always present on Apple Silicon).
@@ -1525,11 +1525,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
                             && u32(x->imm) == 0x6E201C00u && x->ops.size() == 2;
                     };
                     if (is_eor(l)) {
-                        i->ops = {l->ops[0], l->ops[1], r};
-                        i->imm = arm_imm(ArmForm::Ternary, 0xCE000000);
+                        set_operands(i, {l->ops[0], l->ops[1], r});
+                        set_imm(i, arm_imm(ArmForm::Ternary, 0xCE000000));
                     } else if (is_eor(r)) {
-                        i->ops = {r->ops[0], r->ops[1], l};
-                        i->imm = arm_imm(ArmForm::Ternary, 0xCE000000);
+                        set_operands(i, {r->ops[0], r->ops[1], l});
+                        set_imm(i, arm_imm(ArmForm::Ternary, 0xCE000000));
                     }
                 } else if (mode == ArmForm::Binary && insn == 0x4EA01C00u && i->ops.size() == 2) {
                     // (a > mask) | (b > mask) == ((a | b) > mask) when mask is splat(2^k - 1).
@@ -1552,9 +1552,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         if (pos < b->insts.size()) {
                             Inst* orr = IRBuilder(f_).at(b, pos).make(Op::VOp, Ty::V128, {l->ops[0], r->ops[0]});
                             orr->imm = arm_imm(ArmForm::Binary, 0x4EA01C00);
-                            i->ops[0] = orr;
-                            i->ops[1] = kl;
-                            i->imm = arm_imm(ArmForm::Binary, 0x6E203400);
+                            set_operand(i, 0, orr);
+                            set_operand(i, 1, kl);
+                            set_imm(i, arm_imm(ArmForm::Binary, 0x6E203400));
                             n = usize(f_.next_id);
                             skip_.assign(n, Fold::None);
                             ccmp_.assign(n, false);
