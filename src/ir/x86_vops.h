@@ -18,6 +18,7 @@ constexpr i64 vop_map_shift = 8, vop_prefix_shift = 10, vop_has_imm = 1 << 12, v
               vop_y512 = 1LL << 41, vop_kmask = 1LL << 42, vop_kzero = 1LL << 43, vop_kdst = 1LL << 44,
               vop_ksrc = 1LL << 45, vop_dst_src = 1LL << 46,
               vop_er = 1LL << 47, vop_rc_shift = 48, vop_strcmp = 1LL << 50, vop_str_cc_shift = 51;
+constexpr i64 vop_arm = 1LL << 62;  // an instruction from <arm_neon.h>: see ArmForm in ir/ir.h
 
 [[nodiscard]] constexpr i64 x86_vop_pmaxminsd(bool max, bool ymm) {
     return (max ? 0x3D : 0x39) | (1 << vop_map_shift) | vop_vex | (ymm ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0);
@@ -62,9 +63,9 @@ constexpr i64 x86_vop_inserti128_hi =
 }
 constexpr i64 x86_vop_unpcklps = 0x14 | 3 << vop_prefix_shift;
 
-[[nodiscard]] constexpr bool x86_vop_is_evex(i64 enc) { return (enc & vop_evex) != 0; }
+[[nodiscard]] constexpr bool x86_vop_is_evex(i64 enc) { return (enc & vop_evex) != 0 && !(enc & vop_arm); }
 [[nodiscard]] constexpr int x86_vop_mask_lanes(i64 enc) {
-    if (!(enc & vop_kdst)) return 0;
+    if (!(enc & vop_kdst) || enc & vop_arm) return 0;
     int op = int(enc & 0xFF), map = int((enc >> vop_map_shift) & 3);
     int pre = int((enc >> vop_prefix_shift) & 3), dq = enc & vop_w ? 8 : 4, bw = enc & vop_w ? 2 : 1, size = 0;
     if (map == 0) size = op == 0x74 || op == 0x64 ? 1 : op == 0x75 || op == 0x65 ? 2 : op == 0x76 || op == 0x66 ? 4 : op == 0xC2 ? dq : 0;
@@ -339,7 +340,7 @@ inline bool x86_vop_fold_more(i64 enc, u32 n, u32 nx, u32 ny, bool two, const u8
 }
 
 inline bool x86_vop_fold(i64 enc, u32 n, u32 nx, u32 ny, usize nops, const u8* x, const u8* y, u8* out) {
-    if (enc & (vop_kmask | vop_kdst | vop_ksrc | vop_dst_src | vop_rev | vop_is4 | vop_xmm0 | vop_er | vop_strcmp))
+    if (enc & (vop_kmask | vop_kdst | vop_ksrc | vop_dst_src | vop_rev | vop_is4 | vop_xmm0 | vop_er | vop_strcmp | vop_arm))
         return false;
     auto op = u8(enc);
     int map = int((enc >> vop_map_shift) & 3);

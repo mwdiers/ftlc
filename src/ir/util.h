@@ -39,26 +39,6 @@ inline usize uses_in(const Function& f, const Inst* v) {
     return n;
 }
 
-inline const Inst* object_root(const Function& f, const Inst* p) {
-    auto scaled = [](const Inst* x) { return (x->op == Op::Shl || x->op == Op::Mul) && x->ops[1]->is_const(); };
-    for (int k = 0; k < 4; ++k) {
-        p = base_offset(p, false).base;
-        if (p->op != Op::Add || p->ty != Ty::I64 || p->int_addr) break;
-        if (scaled(p->ops[1]) && !scaled(p->ops[0])) p = p->ops[0];
-        else if (scaled(p->ops[0]) && !scaled(p->ops[1])) p = p->ops[1];
-        else break;
-    }
-    if (p->op == Op::Arg) return usize(p->imm) < f.restrict_params.size() && f.restrict_params[p->imm] ? p : nullptr;
-    return p->op == Op::Alloca || p->op == Op::GlobalAddr || p->op == Op::StrAddr ? p : nullptr;
-}
-inline bool distinct_objects(const Function& f, const Inst* a, const Inst* b) {
-    const Inst* x = object_root(f, a);
-    const Inst* y = object_root(f, b);
-    if (!x || !y) return false;
-    if (x->op == Op::Alloca || y->op == Op::Alloca || x->op == Op::Arg || y->op == Op::Arg) return x != y;
-    return x->op != y->op || x->imm != y->imm;
-}
-
 inline bool pure_call(const Inst* i) {
     return i->op == Op::Call && i->callee && (i->callee->attrs & (FnAttr::Pure | FnAttr::Const))
         && i->callee->ret_ty != Ty::None && i->ty != Ty::None;

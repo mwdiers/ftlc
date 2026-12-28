@@ -36,6 +36,13 @@ class Promoter {
         Vec<usize> tried(usize(f_.next_id) + 1, 0);
         usize nb = f_.blocks.size();
         Vec<Block*> latches, outside;
+        for (usize hi = 0; arch_info.arch == Arch::A64 && hi < nb; ++hi) {
+            Block* h = f_.blocks[hi];
+            loop_entries(h, latches, outside);
+            if (latches.empty() || outside.size() != 1 || outside[0]->succs.size() == 1) continue;
+            ai();
+            dedicated_preheader(f_, h, outside[0]);
+        }
         for (usize hi = 0; hi < nb; ++hi) {
             Block* h = f_.blocks[hi];
             loop_entries(h, latches, outside);
@@ -342,9 +349,9 @@ class Promoter {
         if (x->op == Op::VMem) {
             if (is_prefetch(x)) return false;
             if (arch_info.arch == Arch::A64) {
-                if (neon_form(x->imm) == NeonForm::Unary && x->ops.size() == 2)
+                if (arm_form(x->imm) == ArmForm::Unary && x->ops.size() == 2)
                     return !ai.disjoint(a, x->ops[0]) || (sinks && !ai.disjoint(a, x->ops[1]));
-                if (neon_form(x->imm) == NeonForm::Tied && !x->ops.empty()) return !ai.disjoint(a, x->ops[0]);
+                if (arm_form(x->imm) == ArmForm::Tied && !x->ops.empty()) return !ai.disjoint(a, x->ops[0]);
             }
             return true;
         }

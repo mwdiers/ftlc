@@ -468,7 +468,7 @@ bool if_convert(Function& f, bool wide, bool floats, bool extremes) {
                     if (!floats || !blend_condition(br->ops[0], phi->ty)) ok = false;
                     ++float_selects;
                 }
-            } else if (is_ivec_ty(phi->ty)) {
+            } else if (is_vec_ty(phi->ty)) {
                 ok = false;
             }
             ++selects;
@@ -591,6 +591,7 @@ bool fold_branch_selects(Function& f) {
                 Block* s0 = b->succs[0];
                 b->succs.set(0, b->succs[1]);
                 b->succs.set(1, s0);
+                if (f32 x = taken_share(t); x >= 0) set_taken_share(t, 1 - x);
             }
             changed = true;
         }
@@ -722,6 +723,7 @@ bool branch_loaded_steps(Function& f) {
             Block* t = f.new_block();
             Block* e = f.new_block();
             Block* j = f.new_block();
+            j->count = b->count;
             Inst* c = s->ops[0];
             Inst* x = s->ops[1];
             Inst* y = s->ops[2];
@@ -842,6 +844,7 @@ bool branch_recurrent_selects(Function& f) {
         while (b->insts[k]->op != Op::Select || b->insts[k]->ops[0] != c) ++k;
         Block* t = f.new_block();
         Block* j = f.new_block();
+        j->count = b->count;
         Vec<Inst*> phis, rest;
         for (usize q = k; q < b->insts.size(); ++q) {
             Inst* i = b->insts[q];
