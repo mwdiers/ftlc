@@ -534,6 +534,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
         f_.cross_valid = false;
     }
 
+    // Whether loads and stores alone use the address a, with an offset that fits into them but not into an addition.
+    bool far_offset(const Inst* a, i64 off) const {
+        auto users = uses_[a->id];
+        return a->ty == Ty::I64 && off >= 4096 && !users.empty() && std::ranges::all_of(users, [&](const Inst* u) {
+            if (!mem_user(u, a)) return false;
+            u32 log2 = access_log2(u);
+            return !(off & ((i64{1} << log2) - 1)) && (off >> log2) < 4096;
+        });
+    }
     bool imm_use(const Inst* u, const Inst* c) const {
         i64 v = c->imm;
         switch (u->op) {
@@ -541,6 +550,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Call:
             case Op::Ret: return true;
             case Op::Add:
+                if (u->ops[1] == c && u->ops[0] != c && far_offset(u, v)) return true;
+                [[fallthrough]];
             case Op::Sub:
                 return (u->ops[1] == c || u->op == Op::Add) && v != INT64_MIN
                     && (add_imm_ok(v) || add_imm_ok(-v));
