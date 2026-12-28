@@ -5770,9 +5770,9 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size, cons
     }
     if constexpr (!target_has_vec128_int) return FloatVectorizer(f, false, false, false).run();
     if (target_has_neon && f.c_runtime) return FloatVectorizer(f, false, false, false).run();
+    i32 id0 = f.next_id;
     bool graphs = false;
     if (target_has_neon && !size) graphs = vectorize_loops_neon(f);
-    i32 id0 = f.next_id;
     Vec<Narrowed> narrowed;
     narrow_truncated_arith(f, narrowed);
     CallsInLoops calls_in_loops;
