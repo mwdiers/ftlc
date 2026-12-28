@@ -1527,12 +1527,12 @@ void Parser::end_translation_unit() {
         for (; statics_unit_start_ < static_objs_.size(); ++statics_unit_start_)
             if (Func* d = full_dtor(static_objs_[statics_unit_start_].obj->ty->elem())) use(d);
         more = lazy_queue_.size() > queued;
-        for (usize k = fid_unit_start_; k < numbered_funcs_.size(); ++k)
-            if (Func* f = numbered_funcs_[k]; !f->body && !f->queued && f->lazy && !f->runtime)
+        for (usize k = fid_unit_start_; k < func_by_id_.size(); ++k)
+            if (Func* f = func_by_id_[k]; !f->body && !f->queued && f->lazy && !f->runtime)
                 f->queued = more = true, lazy_queue_.push_back(f);
         if (more) drain_lazy();
     }
-    fid_unit_start_ = numbered_funcs_.size();
+    fid_unit_start_ = func_by_id_.size();
     poly_unit_start_ = poly_classes_.size();
     unit_member_defs_ = false;
     define_decl_only_instances();

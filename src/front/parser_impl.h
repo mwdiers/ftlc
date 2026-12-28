@@ -3304,7 +3304,7 @@ class Parser {
     Vec<FpCand> fp_cands_;
     usize fp_cands_epoch_ = 0;
     UnorderedMap<Func*, i64> func_ids_;
-    Vec<Func*> numbered_funcs_; // in the order in which they got their numbers
+    Vec<Func*> func_by_id_; // in the order in which they got their numbers, which may leave gaps
     Vec<Func*> func_at_id_; // by number, null where one is free
     struct IdBits {
         Vec<i64> ids;

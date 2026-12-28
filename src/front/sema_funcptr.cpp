@@ -134,7 +134,7 @@ i64 Parser::func_id(Func* f, Type* sig) {
     if (!id) {
         String key = sig_key(view != f ? visible_func_type(f) : sig);
         id = new_func_id(key);
-        numbered_funcs_.push_back(f);
+        func_by_id_.push_back(f);
         usize at = usize(id - first_func_id);
         if (at >= func_at_id_.size()) func_at_id_.resize(at + 1);
         func_at_id_[at] = f;
@@ -1708,10 +1708,10 @@ bool Parser::build_fn_dispatchers() {
         bool open = info.noproto || (!info.wrapper && !info.fty->variadic && fp_open_.contains(sk));
         bool data_in = !info.wrapper && data_sigs != fp_cast_from_.end() && data_sigs->second.contains(sk);
         if (open) {
-            if (fp_cands_.size() != numbered_funcs_.size()) {
+            if (fp_cands_.size() != func_by_id_.size()) {
                 usize from = fp_cands_.size();
-                fp_cands_.resize(numbered_funcs_.size(), {});
-                for (usize k = from; k < fp_cands_.size(); ++k) fp_cands_[k].f = numbered_funcs_[k];
+                fp_cands_.resize(func_by_id_.size(), {});
+                for (usize k = from; k < fp_cands_.size(); ++k) fp_cands_[k].f = func_by_id_[k];
                 cands_checked = false;
             }
             if (!cands_checked)
