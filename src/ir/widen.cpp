@@ -457,9 +457,67 @@ class Widener {
     }
 };
 
+// int max; long level; ... max |= level: C computes in 64 bits and keeps the low half. Do it in 32 bits, or the counter is
+// widened and each round has to extend it again.
+bool narrow_accumulators(Function& f) {
+    auto low_half_op = [](const Inst* v) {
+        return v->ty == Ty::I64
+            && (v->op == Op::Or || v->op == Op::And || v->op == Op::Xor || v->op == Op::Add || v->op == Op::Sub);
+    };
+    auto narrowed = [](const Inst* v) { return v->op == Op::Trunc && v->ty == Ty::I32; };
+    auto extended_phi = [](const Inst* v) {
+        return (v->op == Op::SExt || v->op == Op::ZExt) && v->ops[0]->ty == Ty::I32 && v->ops[0]->op == Op::Phi;
+    };
+    Vec<Inst*> cands;
+    for (Inst* i : insts_of(f))
+        if (narrowed(i) && low_half_op(i->ops[0]) && any_of(i->ops[0]->ops, extended_phi)) cands.push_back(i);
+    if (cands.empty()) return false;
+    UseLists uses;
+    uses.build(f);
+    auto all_uses = [&](const Inst* v, auto ok) {
+        for (const Inst* u : uses.of(v))
+            if (!ok(u)) return false;
+        return true;
+    };
+    // the new value comes back to the phi, at once or through the phis of the branches in the loop
+    auto returns_to = [&](auto& self, const Inst* v, const Inst* phi, int depth) -> bool {
+        for (const Inst* u : uses.of(v)) {
+            if (u == phi) return true;
+            if (depth > 0 && u->op == Op::Phi && u->ty == Ty::I32 && self(self, u, phi, depth - 1)) return true;
+        }
+        return false;
+    };
+    Replacer rep(f);
+    bool changed = false;
+    for (Inst* t : cands) {
+        Inst* v = t->ops[0];
+        usize k = extended_phi(v->ops[0]) ? 0 : 1;
+        Inst* e = v->ops[k];
+        Inst* o = v->ops[1 - k];
+        if (o == e || !all_uses(v, narrowed) || !returns_to(returns_to, t, e->ops[0], 3)
+            || !all_uses(e, [&](const Inst* u) { return low_half_op(u) && all_uses(u, narrowed); }))
+            continue;
+        IRBuilder B = IRBuilder(f).before(t);
+        Inst* x = o->is_const() ? B.entry_const(Ty::I32, i32(o->imm))
+            : (o->op == Op::SExt || o->op == Op::ZExt) && o->ops[0]->ty == Ty::I32 ? o->ops[0]
+                                                                              : B.make(Op::Trunc, Ty::I32, {o});
+        Inst* n = k == 0 ? B.make(v->op, Ty::I32, {e->ops[0], x}) : B.make(v->op, Ty::I32, {x, e->ops[0]});
+        rep.set(t, n);
+        kill(t);
+        changed = true;
+    }
+    if (!changed) return false;
+    rep.apply(f, true);
+    eliminate_dead_code(f);
+    return true;
 }
 
-bool widen_sign_extensions(Function& f) { return Widener(f).run(); }
+}
+
+bool widen_sign_extensions(Function& f) {
+    bool narrowed = narrow_accumulators(f);
+    return Widener(f).run() || narrowed;
+}
 
 bool widen_counted_extensions(Function& f) {
     struct Range {
