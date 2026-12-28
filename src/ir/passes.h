@@ -88,6 +88,7 @@ bool merge_narrow_stores(Function& f);
 bool split_combined_stores(Function& f);
 bool split_reloaded_copies(Function& f);
 bool combine_byte_loads(Function& f);
+bool simplify_clips(Function& f);
 bool combine_byte_stores(Function& f);
 bool widen_sign_extensions(Function& f);
 bool retire_narrow_counters(Function& f);

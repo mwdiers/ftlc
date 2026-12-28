@@ -81,6 +81,7 @@
 #include "ir/jumpthread.cpp"
 #include "ir/exception_flag.cpp"
 #include "ir/bitloop.cpp"
+#include "ir/clip.cpp"
 #include "ir/unroll_jam.cpp"
 #include "ir/widen.cpp"
 #include "ir/vectorize_lanes.cpp"
