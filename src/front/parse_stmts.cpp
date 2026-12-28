@@ -1429,8 +1429,8 @@ bool Parser::asm_symbol(Expr* e, String& name) {
     Func* f = nullptr;
     Var* v = nullptr;
     if (i64 id; e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func && constant_int(e, &id)
-                && id >= first_func_id && id - first_func_id < i64(func_by_id_.size()))
-        f = func_by_id_[usize(id - first_func_id)];
+                && func_of_id(id))
+        f = func_of_id(id);
     else if (e->kind == ExprKind::AddrOf && e->a && e->a->kind == ExprKind::Var && e->a->var->global) v = e->a->var;
     else return false;
     name = ".Lftl_symbol" + std::to_string(asm_named_.size());
@@ -1556,7 +1556,9 @@ void Parser::define_asm_calls_by_id() {
         bool fits = !(f->cls && !f->is_static) && scalar(f->ty->base)
             && std::ranges::all_of(f->ty->params, scalar);
         if (fits) use(f);
-        targets.push_back(fits ? f->ty->variadic ? asm_variadic_stub(f, asm_by_id_->loc) : f : nullptr);
+        usize at = usize(func_ids_[f] - first_func_id);
+        if (at >= targets.size()) targets.resize(at + 1);
+        if (fits) targets[at] = f->ty->variadic ? asm_variadic_stub(f, asm_by_id_->loc) : f;
         if (k + 1 == func_by_id_.size()) drain_lazy();
     }
     constexpr bool x64 = target_is_x64;

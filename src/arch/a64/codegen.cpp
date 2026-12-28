@@ -212,9 +212,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if ((i->op == Op::Copy || i->op == Op::Trunc || i->op == Op::ZExt) && !folded(i->ops[0]->id))
             iv.add_hint(i->ops[0]->id);
         if (calls(i) && i->op != Op::MemCopy) iv.fixed_hint = i8(is_fp(i->ty) ? V : 0);
-        if (i->op == Op::CallHi)
-            iv.fixed_hint = i->ops[0]->op == Op::Syscall ? i8(asm_regs(mod_.strings, i->ops[0]).out[i->imm])
-                                                        : i8(result_reg(i->ops[0], i));
+        if (i->op == Op::CallHi) iv.fixed_hint = i8(result_reg(i->ops[0], i));
     }
     void operand_hints(Inst* i) {
         auto hint = [&](Inst* o, i32 r) {
@@ -895,8 +893,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (ret_too) a_.ins(ret());
     }
 
-    static i32 result_reg(const Inst* first, const Inst* second) {
+    i32 result_reg(const Inst* first, const Inst* second) const {
         if (!second) return is_fp(first->ty) ? V : 0;
+        if (first->op == Op::Syscall) return asm_regs(mod_.strings, first).out[second->imm];
         bool same = is_fp(first->ty) == is_fp(second->ty);
         return (is_fp(second->ty) ? V : 0) + (same ? 1 : 0);
     }
