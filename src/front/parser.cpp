@@ -637,7 +637,6 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         sym_likely_mark = interner().intern("__ftl_likely"), sym_unlikely_mark = interner().intern("__ftl_unlikely");
     u32 sym_alignas_kw = cxx ? sym_alignas : sym_alignas2;
     u32 sym_may_alias = interner().intern("may_alias"), sym_may_alias2 = interner().intern("__may_alias__");
-    auto is_may_alias = [&](u32 sym) { return sym == sym_may_alias || sym == sym_may_alias2; };
     if (usize n = t.size(), k = n - 2; n > from + 3 && t[n - 1].kind == Tok::Eof
         && (t[k].kind == Tok::RParen || (t[k].kind == Tok::RBrack && t[k - 1].kind == Tok::RBrack))) {
         auto opens = [&](usize i) { return t[i].kind == Tok::LParen || t[i].kind == Tok::LBrack; };
@@ -668,6 +667,24 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 if (!d && t[k].kind == Tok::Ident && (t[k].sym == sym_ft || t[k].sym == sym_ft2)) t[b].suffix |= SufFallthrough;
     };
     auto past_packed = [&]() { return w > from && t[w - 1].kind == Tok::Ident && t[w - 1].sym == sym_packed_mark ? w - 1 : w; };
+    // Accesses to members of a union may alias everything anyway. So the attribute asks for nothing more on the definition
+    // of one, where it follows 'union' or the '}'; elsewhere it turns type-based aliasing off for the whole program.
+    auto is_may_alias = [&](u32 sym) {
+        if (sym != sym_may_alias && sym != sym_may_alias2) return false;
+        auto is_union = [&](usize k) { return k > from && t[k - 1].kind == Tok::Ident && t[k - 1].sym == S_union; };
+        usize k = past_packed();
+        if (k > from && t[k - 1].kind == Tok::RBrace) {
+            usize d = 0;
+            do {
+                --k;
+                if (t[k].kind == Tok::RBrace) ++d;
+                if (t[k].kind == Tok::LBrace) --d;
+            } while (d && k > from);
+            if (d) return true;
+            if (k > from && t[k - 1].kind == Tok::Ident && !is_union(k)) --k;
+        }
+        return !is_union(k);
+    };
     auto after_template_header = [&]() {
         if (!cxx || w == from || t[w - 1].kind != Tok::Gt) return false;
         usize k = w - 1;
