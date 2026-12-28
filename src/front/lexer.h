@@ -208,6 +208,7 @@ struct LexResult {
         u32 at = 0;
         u16 fn = 0;
         bool cls = false;
+        bool aligned = false;  // the declaration has an alignas(...) that was an attribute
         u32 align = 0;
         u32 init_prio = 0;
         u32 alias = 0;
