@@ -25,6 +25,7 @@ enum class VKind : u8 {
     Low,  // the low bits of the operand, read as this node's range says
     Cmp,  // all ones or zero, as is every operation on masks
     Select, Min, Max, Abs, AbsDiff, Average,
+    Given, // registers that somebody else fills in
 };
 
 struct VNode {
@@ -32,6 +33,7 @@ struct VNode {
     Op cmp = Op::Eq;
     bool mask = false;
     bool round = false;
+    bool here = false; // a splat of a scalar that the loop computes
     Ty ty = Ty::I32;
     int demand = 0; // low bits that the users look at
     int width = 0;  // bytes of a lane; 0: any
@@ -101,6 +103,7 @@ constexpr u32 add = 0x4E208400, sub = 0x6E208400, mul = 0x4E209C00, and_ = 0x4E2
               sxtl = 0x0F00A400, uxtl = 0x2F00A400, xtn = 0x0E212800, uzp1 = 0x4E001800, saddl = 0x0E200000,
               uaddl = 0x2E200000, ssubl = 0x0E202000, usubl = 0x2E202000, smull = 0x0E20C000, umull = 0x2E20C000,
               smlal = 0x0E208000, umlal = 0x2E208000, saddlp = 0x4E202800, uaddlp = 0x6E202800, sadalp = 0x4E206800,
+              saddw = 0x0E201000, uaddw = 0x2E201000, ssubw = 0x0E203000, usubw = 0x2E203000, zip1_d = 0x4EC03800,
               uadalp = 0x6E206800, addv = 0x4E31B800, addp_d = 0x5EF1B800, smaxv = 0x4E30A800, umaxv = 0x6E30A800,
               sminv = 0x4E31A800, uminv = 0x6E31A800, high = 0x40000000;
 constexpr u32 dup[] = {0x4E010C00, 0x4E020C00, 0x4E040C00, 0x4E080C00};
@@ -218,6 +221,12 @@ class NeonGraph {
         return is_max ? ranged(node(VKind::Max, ty, a, b), max(a->lo, b->lo), max(a->hi, b->hi))
                       : ranged(node(VKind::Min, ty, a, b), min(a->lo, b->lo), min(a->hi, b->hi));
     }
+    VNode* bounded(Ty ty, VNode* a, i64 lo, i64 hi) {
+        a = number(a);
+        auto bound = [&](i64 v) { return splat(IRBuilder(f_).at_index(f_.blocks[0], 0).constant(ty, v)); };
+        if (a->lo < lo) a = minmax(true, false, ty, a, bound(lo));
+        return a->hi > hi ? minmax(false, false, ty, a, bound(hi)) : a;
+    }
     VNode* absolute(Ty ty, VNode* a) {
         a = number(a);
         if (a->lo == all_of(ty).lo) return ranged(node(VKind::Abs, ty, a), 0, 0, false);
@@ -250,6 +259,7 @@ class NeonGraph {
                 case VKind::Splat:
                 case VKind::Ramp:
                 case VKind::Table:
+                case VKind::Given:
                 case VKind::Load: break;
                 case VKind::Cmp:
                 case VKind::Min:
@@ -279,6 +289,7 @@ class NeonGraph {
             switch (n->kind) {
                 case VKind::Splat:
                 case VKind::Ramp:
+                case VKind::Given:
                 case VKind::Table: break;
                 case VKind::Load: n->width = int(ty_size(n->scalar->mem)); break;
                 case VKind::Cmp:
@@ -331,6 +342,11 @@ class NeonGraph {
         for (const auto& n : nodes_)
             if (n->kind == VKind::Ramp && n->users) fn(n.get());
     }
+    // The scalars that the loop itself computes.
+    template <class F> void each_scalar(F fn) {
+        for (const auto& n : nodes_)
+            if (n->users && (n->kind == VKind::Ramp || (n->kind == VKind::Splat && n->here))) fn(n.get());
+    }
     int registers(int w) const { return max(1, lanes_ * w / 16); }
     // How many instructions the nodes take, about.
     int cost() const {
@@ -348,7 +364,7 @@ class NeonGraph {
     // Code. The scalars of splats must be computed before `pre` ends; without a `pre`, all code goes to one place.
     IRBuilder ib() const { return IRBuilder(f_).collect(at_, *seq_); }
     void begin(Block* at, Vec<Inst*>* seq, Block* pre) { at_ = at, seq_ = seq, pre_ = pre; }
-    IRBuilder outer() const { return pre_ ? IRBuilder(f_).before_terminator(pre_) : ib(); }
+    IRBuilder outer(bool here = false) const { return pre_ && !here ? IRBuilder(f_).before_terminator(pre_) : ib(); }
     Inst* vop(const IRBuilder& b, ArmForm form, u32 insn, InitList<Inst*> ops) {
         IRBuilder c = b;
         Inst* i = c.make(Op::VOp, Ty::V128, ops);
@@ -380,7 +396,7 @@ class NeonGraph {
         int regs = registers(w);
         if (!n->width) {
             if (n->kind == VKind::Splat) {
-                auto pb = outer();
+                auto pb = outer(n->here);
                 Inst* x = n->scalar->is_const() ? pb.entry_const(n->ty, n->scalar->imm) : n->scalar;
                 Inst* s = vop(pb, ArmForm::FromGpr, Neon::dup[log2_of(w)], {x});
                 out.assign(usize(regs), s);
@@ -418,8 +434,8 @@ class NeonGraph {
         return n->parts[log2_of(w)] = std::move(made);
     }
 
-    // A sum's addend n, added to the registers acc of w-byte lanes.
-    void accumulate(Vec<Inst*>& acc, VNode* n, int w, bool minus) {
+    // A sum's addend n, added to the registers acc of w-byte lanes. Only the total of all lanes counts, unless in_place.
+    void accumulate(Vec<Inst*>& acc, VNode* n, int w, bool minus, bool in_place = false) {
         int nw = n->width;
         bool sign = n->lo < 0;
         if (!minus && n->kind == VKind::Mul && nw == w && w > 2 && n->users == 1 && lanes_ * w / 2 >= 8) {
@@ -433,8 +449,14 @@ class NeonGraph {
                 return;
             }
         }
-        if (!minus && nw && nw * 2 < w && lanes_ * nw == 8) nw *= 2;
-        if (!minus && nw && nw < w && lanes_ * nw >= 16) {
+        if (in_place && nw && nw < w) {
+            const Vec<Inst*>& x = get(n, w / 2);
+            const u32 insn = sized(minus ? (sign ? Neon::ssubw : Neon::usubw) : sign ? Neon::saddw : Neon::uaddw, w / 2);
+            for (usize k = 0; k < acc.size(); ++k) acc[k] = vop(k % 2 ? insn | Neon::high : insn, acc[k], x[k / 2]);
+            return;
+        }
+        if (!minus && !in_place && nw && nw * 2 < w && lanes_ * nw == 8) nw *= 2;
+        if (!minus && !in_place && nw && nw < w && lanes_ * nw >= 16) {
             Vec<Inst*> x = get(n, nw);
             for (; nw * 2 < w; nw *= 2)
                 for (Inst*& p : x) p = vop(sized(sign ? Neon::saddlp : Neon::uaddlp, nw), p);
@@ -562,7 +584,7 @@ class NeonGraph {
             case VKind::ShlV:
             case VKind::ShrV:
             case VKind::SarV: {
-                auto pb = outer();
+                auto pb = outer(n->b->here);
                 Inst* s = pb.make(Op::And, n->b->ty, {n->b->scalar, pb.entry_const(n->b->ty, 8 * w - 1)});
                 if (n->kind != VKind::ShlV) s = pb.make(Op::Neg, n->b->ty, {s});
                 s = vop(pb, ArmForm::FromGpr, Neon::dup[0], {s});
@@ -632,6 +654,61 @@ Extreme extreme_of(const Inst* c, Inst* t, Inst* e) {
     return {};
 }
 
+// Clips to n bits that are written with a mask: (x + 0x80) & ~0xFF ? (x >> 31) ^ 0x7F : x, and x & ~0xFF ? ~x >> 31 : x.
+struct Clip {
+    Inst* x = nullptr;
+    i64 lo = 0, hi = 0;
+};
+Clip clip_of(const Inst* c, Inst* t, Inst* e, int bits_read) {
+    if ((c->op == Op::Ne || c->op == Op::Eq) && c->ops[1]->is_const(0)) {
+        if (c->op == Op::Eq) swap(t, e);
+        c = c->ops[0];
+    }
+    if (c->op != Op::And || !c->ops[1]->is_const() || c->ops[1]->imm >= -1) return {};
+    Inst* x = c->ops[0];
+    const int all = bits_of(x->ty), n = std::countr_zero(u64(c->ops[1]->imm));
+    if (n >= all || const_imm(x->ty, c->ops[1]->imm) != -(i64{1} << n) || t->ty != x->ty || e->ty != x->ty) return {};
+    const bool sign = n > 1 && x->op == Op::Add && x->ops[1]->is_const(const_imm(x->ty, i64{1} << (n - 1)));
+    if (sign) x = x->ops[0];
+    bool whole = bits_read <= n || sign; // whether the other arm gives the bound itself, not only its low bits
+    auto inner = [&](Inst* a) { // without extensions that keep what is in the range
+        for (;;) {
+            const bool sx = a->op == Op::SExt8 || a->op == Op::SExt16;
+            const int to = sx ? (a->op == Op::SExt8 ? 8 : 16) : a->op == Op::ZExt8 ? 8 : a->op == Op::ZExt16 ? 16 : 0;
+            if (!to || (sign ? !sx || to < n : sx ? to <= n : to < n)) return a;
+            whole |= !sign && to == n && !sx;
+            a = a->ops[0];
+        }
+    };
+    e = inner(e);
+    if (e != x) return {};
+    if (bits_read > n) whole = sign;
+    t = inner(t);
+    if (sign) {
+        const i64 top = (i64{1} << (n - 1)) - 1;
+        const Inst* s = t->ops[0];
+        if (t->op != Op::Xor || !t->ops[1]->is_const(top) || s->op != Op::Sar || s->ops[0] != x || !s->ops[1]->is_const(all - 1)) return {};
+        return {x, -top - 1, top};
+    }
+    const i64 top = i64(~u64{0} >> (64 - n));
+    if (t->op == Op::And && t->ops[1]->is_const(top)) t = t->ops[0], whole = true;
+    const bool first = t->op == Op::Sar && t->ops[1]->is_const(all - 1) && t->ops[0]->op == Op::Not && t->ops[0]->ops[0] == x;
+    const bool last = t->op == Op::Not && t->ops[0]->op == Op::Sar && t->ops[0]->ops[1]->is_const(all - 1) && t->ops[0]->ops[0] == x;
+    return whole && (first || last) ? Clip{x, 0, top} : Clip{};
+}
+template <class ValueOf>
+VNode* clip(NeonGraph& g, Ty ty, const Clip& k, ValueOf value) {
+    VNode* a = value(k.x);
+    return a ? g.bounded(ty, a, k.lo, k.hi) : nullptr;
+}
+// The node of a clip of which only the low bits are stored. Null: x is none.
+template <class ValueOf>
+VNode* clipped(NeonGraph& g, Inst* x, int bits_read, ValueOf value) {
+    if (x->op != Op::Select) return nullptr;
+    Clip k = clip_of(x->ops[0], x->ops[1], x->ops[2], bits_read);
+    return k.x ? clip(g, x->ty, k, value) : nullptr;
+}
+
 // c ? t : e
 template <class ValueOf>
 VNode* choice(NeonGraph& g, Ty ty, Inst* c, Inst* t, Inst* e, ValueOf value) {
@@ -641,6 +718,8 @@ VNode* choice(NeonGraph& g, Ty ty, Inst* c, Inst* t, Inst* e, ValueOf value) {
         VNode* n = x.kind == Extreme::Abs ? g.absolute(ty, a) : g.minmax(x.kind == Extreme::Max, x.uns, ty, a, b);
         if (n) return n;
     }
+    if (Clip k = clip_of(c, t, e, 64); k.x)
+        if (VNode* n = clip(g, ty, k, value)) return n;
     VNode *m = value(c), *a = m ? value(t) : nullptr, *b = a ? value(e) : nullptr;
     return b ? g.select(ty, m, a, b) : nullptr;
 }
@@ -692,6 +771,12 @@ class NeonLoops {
         for (usize k = 0, n = f_.blocks.size(); k < n; ++k)
             if (match(f_.blocks[k])) transform(), changed = true;
         return changed;
+    }
+    bool matches(Block* b) { return match(b); }
+    bool same_address(const Inst* a, const Inst* b) const {
+        Sum p, q;
+        add_terms(a, 1, &p), add_terms(b, 1, &q);
+        return p == q && p.c == q.c;
     }
 
    private:
@@ -1179,7 +1264,8 @@ class NeonLoops {
         }
         for (Access& a : accesses_)
             if (a.i->op == Op::Store) {
-                a.value = g_->number(value(a.i->ops[1]));
+                a.value = clipped(*g_, a.i->ops[1], int(ty_size(a.i->mem)) * 8, [&](Inst* o) { return value(o); });
+                if (!a.value) a.value = g_->number(value(a.i->ops[1]));
                 if (!a.value) return false;
                 g_->use(a.value, int(ty_size(a.i->mem)) * 8);
             }
@@ -1628,6 +1714,724 @@ class NeonLoops {
     }
 };
 
+// A loop whose body has a loop inside: lanes are the iterations of the outer one, as in
+//     for (i = 0; i < w; i++) { int s = 64; for (j = 0; j < n; j++) s += rows[j][i] * f[j]; d[i] = s >> 7; }
+// The inner loop stays, with the same control. What is the same for every i (rows[j], f[j]) stays scalar in it. It is
+// tried where the inner loop itself is none for NeonLoops, and sums keep their order, so they need no additions across.
+//
+// The rows are only known when the inner loop reads them. So a copy of it, with the scalar code alone, first looks
+// whether any of what it reads lies in what the outer loop writes. It reads nothing that the first iteration does not.
+class NeonNests {
+   public:
+    explicit NeonNests(Function& f) : f_(f), loops_(f) {}
+    bool run() {
+        bool changed = false;
+        for (usize k = 0, n = f_.blocks.size(); k < n; ++k)
+            if (match(f_.blocks[k])) transform(), changed = true;
+        return changed;
+    }
+
+   private:
+    enum Home : int { H, P, I, L, Homes }; // the header, a block before the inner loop, that loop, and what follows it
+    struct Counter {
+        Inst *phi, *next;
+        i64 step;
+    };
+    struct Read {
+        Inst* load;
+        int home;
+        enum Kind : u8 { Same, Row, Lanes } kind; // the same for every i; neighbouring elements; anything else, one by one
+        bool check;
+    };
+    struct Carried { // a value of the inner loop with its own lanes
+        Inst *phi, *next;
+        VNode* start;
+        int start_home;
+        Vec<Pair<VNode*, bool>> terms; // next = phi + terms, or:
+        VNode* whole = nullptr;
+        Vec<Inst*> parts, out;
+    };
+    struct Merge { // a phi behind the inner loop
+        Inst* phi;
+        VNode* from[2]; // by the predecessor
+        int home[2];
+        Vec<Inst*> parts;
+    };
+    struct Given {
+        VNode* node;
+        Inst* x;
+        VNode* there; // in the graph of the block that computes it
+    };
+    struct Copies { // of scalar code, for one of the blocks each
+        Vec<Pair<const Inst*, Inst*>> made;
+        Block* to[Homes];
+        Vec<Inst*>* seq[Homes];
+    };
+
+    Function& f_;
+    NeonLoops loops_;
+    Block* at_[Homes] = {};
+    Block *pre_ = nullptr, *exit_ = nullptr;
+    usize pre_idx_ = 0, self_ = 0;
+    bool guarded_ = false;
+    Vec<Counter> counters_;
+    const Counter* tested_ = nullptr;
+    Inst *bound_ = nullptr, *store_ = nullptr;
+    Vec<Read> reads_;
+    Vec<u8> varies_; // by id: not the same for every i
+    Vec<Carried> carried_;
+    Vec<Merge> merges_;
+    Optional<NeonGraph> g_[Homes];
+    Vec<Pair<const Inst*, VNode*>> values_[Homes];
+    Vec<Given> givens_[Homes];
+    VNode* stored_ = nullptr;
+    int lanes_ = 0;
+    Vec<int> steps_; // a loop with so many lanes, and then perhaps one round with fewer
+
+    int home(const Inst* i) const {
+        for (int h = 0; h < Homes; ++h)
+            if (at_[h] && i->block == at_[h]) return h;
+        return -1;
+    }
+    bool inside(const Inst* i) const { return !i->is_const() && home(i) >= 0; }
+    bool varies(const Inst* i) const { return inside(i) && varies_[usize(i->id)]; }
+    static int size_of(Ty t) { return t == Ty::I64 ? 8 : 4; }
+
+    bool match_shape(Block* b) {
+        const Inst* t = b->terminator();
+        if (b->vector_loop || b->preds.size() != 2 || b->succs.size() != 2 || !t || t->op != Op::CondBr
+            || (b->succs[0] == b) == (b->succs[1] == b))
+            return false;
+        self_ = pred_index(b, b);
+        Block *x = b->preds[1 - self_], *l = b->succs[b->succs[0] == b ? 1 : 0], *p = nullptr;
+        if (x->preds.size() == 1 && x->succs.size() == 1 && x->preds[0]->succs.size() == 2 && contains(x->preds[0]->succs, l)) p = x, x = x->preds[0];
+        guarded_ = x->succs.size() == 2;
+        if (x == l || (p && !guarded_) || !x->terminator() || x->terminator()->op != (guarded_ ? Op::CondBr : Op::Br)) return false;
+        if (guarded_ && (!contains(x->succs, l) || !contains(x->succs, p ? p : b))) return false;
+        if (l->preds.size() != (guarded_ ? 2u : 1u) || l->succs.size() != 2 || l->succs[0] != x || !l->terminator()
+            || l->terminator()->op != Op::CondBr || x->preds.size() != 2 || !contains(x->preds, l))
+            return false;
+        at_[H] = x, at_[P] = p, at_[I] = b, at_[L] = l;
+        pre_idx_ = 1 - pred_index(x, l), pre_ = x->preds[pre_idx_], exit_ = l->succs[1];
+        for (const Block* y : at_)
+            if (y == exit_ || y == pre_) return false;
+        return !pre_->vector_loop && std::ranges::count(pre_->succs, x) == 1;
+    }
+
+    // By how much a value grows with each i. False: not by a constant.
+    bool step_of(const Inst* x, i64* s, int depth = 0) const {
+        *s = 0;
+        if (!varies(x)) return true;
+        if (depth > 12) return false;
+        i64 p = 0, q = 0;
+        switch (x->op) {
+            case Op::Phi:
+                for (const Counter& c : counters_)
+                    if (c.phi == x) return *s = c.step, true;
+                return false;
+            case Op::Add:
+            case Op::Sub:
+                if (!step_of(x->ops[0], &p, depth + 1) || !step_of(x->ops[1], &q, depth + 1)) return false;
+                return x->op == Op::Add ? !__builtin_add_overflow(p, q, s) : !__builtin_sub_overflow(p, q, s);
+            case Op::Shl:
+            case Op::Mul:
+                if (!x->ops[1]->is_const() || !step_of(x->ops[0], &p, depth + 1)) return false;
+                return !__builtin_mul_overflow(p, x->op == Op::Mul ? x->ops[1]->imm : i64{1} << (x->ops[1]->imm & (x->ty == Ty::I64 ? 63 : 31)), s);
+            case Op::Trunc: return step_of(x->ops[0], s, depth + 1);
+            case Op::SExt:
+            case Op::ZExt: { // of the counter that stays below the bound
+                const Inst* y = x->ops[0];
+                const Inst* from = tested_->phi->ops[pre_idx_];
+                bool fine = y == tested_->phi || y == tested_->next;
+                if (x->op == Op::SExt) fine |= y->op == Op::Add && y->nsw && y->ops[0] == tested_->phi && y->ops[1]->is_const();
+                else fine &= from->is_const() && from->imm >= 0;
+                return fine && step_of(y, s, depth + 1);
+            }
+            default: return false;
+        }
+    }
+    // Whether a value is made of counters and of what comes from outside, without memory.
+    bool from_counters(const Inst* x, int depth = 0) const {
+        if (!inside(x)) return true;
+        if (x->op == Op::Phi) return any_of(counters_, [&](const Counter& c) { return c.phi == x; });
+        return depth < 12 && is_pure(x->op) && !is_vec_ty(x->ty) && none_of(x->ops, [&](const Inst* o) { return !from_counters(o, depth + 1); });
+    }
+    // base + x with a small x
+    static bool small_table(const Inst* a, u64* most) {
+        return a->op == Op::Add && (*most = known_umax(a->ops[1])) <= 65536;
+    }
+
+    bool match(Block* b) {
+        if (!match_shape(b)) return false;
+        counters_.clear(), reads_.clear(), store_ = nullptr, tested_ = nullptr;
+        usize size = 0;
+        for (const Block* x : at_) size += x ? x->insts.size() : 0;
+        if (size > 120) return false;
+        const usize back = 1 - pre_idx_;
+        for (Inst* p : at_[H]->phis()) {
+            Inst* n = p->ops[back];
+            if ((p->ty != Ty::I32 && p->ty != Ty::I64) || n->op != Op::Add || home(n) < 0 || n->ops[0] != p || !n->ops[1]->is_const()) return false;
+            counters_.push_back({p, n, n->ops[1]->imm});
+        }
+        const Inst* t = at_[L]->terminator()->ops[0];
+        if (home(t) != L || (t->op != Op::Slt && t->op != Op::Ne) || inside(t->ops[1])) return false;
+        for (const Counter& c : counters_)
+            if (c.next == t->ops[0] && c.step == 1) tested_ = &c;
+        if (!tested_) return false;
+        bound_ = t->ops[1];
+        varies_.assign(usize(f_.next_id), 0);
+        for (const Counter& c : counters_) varies_[usize(c.phi->id)] = 1;
+        for (bool more = true; more;) {
+            more = false;
+            for (const Block* x : at_)
+                if (x)
+                    for (const Inst* i : x->insts)
+                        if (!varies_[usize(i->id)] && any_of(i->ops, [&](const Inst* o) { return varies(o); })) varies_[usize(i->id)] = 1, more = true;
+        }
+        if (varies(b->terminator()->ops[0]) || (guarded_ && varies(at_[H]->terminator()->ops[0]))) return false;
+        for (int h = 0; h < Homes; ++h) {
+            if (!at_[h]) continue;
+            for (Inst* i : at_[h]->insts) {
+                if (is_vec_ty(i->ty)) return false;
+                if (i->op == Op::Store) {
+                    i64 s = 0;
+                    if (h != L || store_ || !is_int_ty(i->mem) || !is_int_ty(i->ops[1]->ty) || !from_counters(i->ops[0]) || !step_of(i->ops[0], &s)
+                        || s != i64(ty_size(i->mem)))
+                        return false;
+                    store_ = i;
+                } else if (i->op == Op::Load) {
+                    reads_.push_back({i, h, Read::Same, true});
+                } else if (i->op != Op::Phi && i->op != Op::Br && i->op != Op::CondBr && !is_pure(i->op)) {
+                    return false;
+                }
+            }
+        }
+        if (!store_) return false;
+        int others = 0;
+        for (Read& r : reads_) {
+            const Inst* l = r.load;
+            const Inst* a = l->ops[0];
+            i64 s = 0;
+            if (varies(a)) {
+                if (!is_int_ty(l->mem) || !is_int_ty(l->ty)) return false;
+                if (step_of(a, &s) && s == i64(ty_size(l->mem))) r.kind = Read::Row;
+                else if (r.home == I || r.home == P || !from_counters(a) || ++others > 1) return false;
+                else r.kind = Read::Lanes;
+            }
+            if (tbaa_disjoint(store_, l) || distinct_objects(f_, store_->ops[0], a)) r.check = false;
+            if (r.kind == Read::Row && l->mem == store_->mem && loops_.same_address(a, store_->ops[0])
+                && (r.home != L || at_[L]->index_of(l) < at_[L]->index_of(store_)))
+                r.check = false; // d[i] = f(d[i])
+            if (u64 most; r.check && (r.home == H || r.home == L)
+                && (!from_counters(a) || (r.kind == Read::Lanes && (!small_table(a, &most) || inside(a->ops[0])))))
+                return false;
+        }
+        if (loops_.matches(b)) return false;
+        for (const Block* x : f_.blocks)
+            if (!contains(at_, x))
+                for (const Inst* i : x->insts)
+                    if (any_of(i->ops, [&](const Inst* o) { return inside(o); })) return false;
+        const Inst* from = tested_->phi->ops[pre_idx_];
+        i64 trips = from->is_const() && bound_->is_const() ? const_span(from, bound_) : -1;
+        steps_.clear();
+        for (int lanes = 16; lanes >= 4 && steps_.size() < 2; lanes /= 2) {
+            if (trips >= 0 && trips < lanes) continue;
+            if (!build(lanes)) {
+                if (!steps_.empty()) break;
+                continue;
+            }
+            steps_.push_back(lanes);
+            if (trips >= 0) trips %= lanes;
+        }
+        return !steps_.empty();
+    }
+
+    // Whether another graph or this one gets the value as registers.
+    const Carried* carried(const Inst* x) const {
+        for (const Carried& c : carried_)
+            if (x == c.phi || (x == c.next && !c.whole)) return &c;
+        return nullptr;
+    }
+    const Merge* merge(const Inst* x) const {
+        for (const Merge& m : merges_)
+            if (m.phi == x) return &m;
+        return nullptr;
+    }
+    VNode* value(int h, Inst* x) {
+        for (auto& [i, n] : values_[h])
+            if (i == x) return n;
+        VNode* n = make(h, x);
+        values_[h].push_back({x, n});
+        return n;
+    }
+    VNode* make(int h, Inst* x) {
+        if (!is_int_ty(x->ty)) return nullptr;
+        NeonGraph& g = *g_[h];
+        if (!varies(x)) {
+            VNode* n = g.splat(x);
+            n->here = inside(x);
+            return n;
+        }
+        const bool registers = carried(x) || merge(x);
+        if (registers || home(x) != h) {
+            Interval r = all_of(x->ty);
+            int w = size_of(x->ty);
+            VNode* there = nullptr;
+            if (!registers) {
+                if (i64 s; step_of(x, &s)) return ramp(g, x, s);
+                if (!(there = root(home(x), x))) return nullptr;
+                r = {there->lo, there->hi}, w = min(w, width_for(r.lo, r.hi));
+            }
+            VNode* n = g.node(VKind::Given, x->ty);
+            n->lo = r.lo, n->hi = r.hi, n->width = w;
+            givens_[h].push_back({n, x, there});
+            return n;
+        }
+        if (x->op == Op::Load) {
+            VNode* n = g.node(VKind::Load, x->ty);
+            Interval r = loaded(x);
+            n->scalar = x, n->lo = r.lo, n->hi = r.hi;
+            return n;
+        }
+        if (i64 s; step_of(x, &s)) return ramp(g, x, s);
+        return x->op == Op::Phi ? nullptr : node_for(g, x, [&](Inst* o) { return value(h, o); });
+    }
+    static VNode* ramp(NeonGraph& g, Inst* x, i64 step) {
+        VNode* n = g.node(VKind::Ramp, x->ty);
+        Interval r = all_of(x->ty);
+        n->scalar = x, n->imm = step, n->lo = r.lo, n->hi = r.hi;
+        return n;
+    }
+    VNode* number(int h, VNode* n) { return g_[h]->number(n); }
+    // A node that something outside its graph takes in full.
+    VNode* root(int h, Inst* x) {
+        VNode* n = number(h, value(h, x));
+        if (n) g_[h]->use(n);
+        return n;
+    }
+
+    // next = phi + x - y ...
+    bool terms_of(Inst* x, const Inst* phi, bool minus, Vec<Pair<Inst*, bool>>* out, bool* found, int depth = 0) const {
+        if (x == phi) return !minus && !std::exchange(*found, true);
+        if (depth && !reaches(x, phi)) return out->push_back({x, minus}), true;
+        if ((x->op != Op::Add && x->op != Op::Sub) || home(x) != I || depth > 16) return false;
+        usize uses = 0;
+        for (const Block* y : at_)
+            uses += y ? uses_in(y, x) : 0;
+        if (depth && uses != 1) return false;
+        if (!depth && uses_in(at_[I], x) != 1) return false;
+        return terms_of(x->ops[0], phi, minus, out, found, depth + 1)
+            && terms_of(x->ops[1], phi, minus != (x->op == Op::Sub), out, found, depth + 1);
+    }
+    bool reaches(const Inst* x, const Inst* phi, int depth = 0) const {
+        if (x == phi) return true;
+        if (home(x) != I || x->op == Op::Phi || x->op == Op::Load) return false;
+        return depth > 12 || any_of(x->ops, [&](const Inst* o) { return reaches(o, phi, depth + 1); });
+    }
+
+    bool build(int lanes) {
+        lanes_ = lanes;
+        carried_.clear(), merges_.clear();
+        for (int h = 0; h < Homes; ++h) g_[h].emplace(f_, lanes), values_[h].clear(), givens_[h].clear();
+        Vec<Vec<Pair<Inst*, bool>>> terms;
+        for (Inst* p : at_[I]->phis()) {
+            if (!varies(p)) continue;
+            if (p->ty != Ty::I32 && p->ty != Ty::I64) return false;
+            Carried c{p, p->ops[self_], nullptr, 0, {}};
+            terms.push_back({});
+            bool found = false;
+            if (c.next == p || !terms_of(c.next, p, false, &terms.back(), &found) || !found) terms.back().clear(), c.whole = g_[I]->zero_node();
+            carried_.push_back(std::move(c));
+        }
+        if (carried_.size() > 6) return false;
+        for (Inst* p : at_[L]->phis())
+            if (varies(p)) {
+                if (p->ty != Ty::I32 && p->ty != Ty::I64) return false;
+                merges_.push_back({p, {}, {}, {}});
+            }
+        for (usize k = 0; k < carried_.size(); ++k) {
+            Carried& c = carried_[k];
+            Inst* s = c.phi->ops[1 - self_];
+            c.start_home = max(home(s), int(H));
+            if (s->is_const()) c.start_home = H;
+            if (!(c.start = root(c.start_home, s))) return false;
+            if (c.whole && !(c.whole = root(I, c.next))) return false;
+            for (auto& [x, minus] : terms[k]) {
+                VNode* n = root(I, x);
+                if (!n) return false;
+                c.terms.push_back({n, minus});
+            }
+        }
+        for (Merge& m : merges_)
+            for (usize k = 0; k < m.phi->ops.size(); ++k) {
+                m.home[k] = at_[L]->preds[k] == at_[I] ? I : H;
+                if (!(m.from[k] = root(m.home[k], m.phi->ops[k]))) return false;
+            }
+        const int stored_bits = int(ty_size(store_->mem)) * 8;
+        stored_ = clipped(*g_[L], store_->ops[1], stored_bits, [&](Inst* o) { return value(L, o); });
+        if (!stored_) stored_ = number(L, value(L, store_->ops[1]));
+        if (!stored_) return false;
+        g_[L]->use(stored_, stored_bits);
+        // values that a block takes from an earlier one were used there above, so all uses are known now
+        int scalar[Homes] = {}, vector[Homes] = {};
+        for (int h = 0; h < Homes; ++h) {
+            if (!g_[h]->choose_widths()) return false;
+            vector[h] = g_[h]->cost();
+            if (!at_[h]) continue;
+            for (const Inst* i : at_[h]->insts) {
+                if (i->op == Op::Phi || i->op == Op::Const || i->op == Op::Br) continue;
+                ++scalar[h];
+                vector[h] += !varies(i) || h == L || (i->op == Op::Load && i->ops[0]->op != Op::Load);
+            }
+        }
+        for (const Carried& c : carried_) vector[I] += int(max(c.terms.size(), usize{1})) * g_[I]->registers(size_of(c.phi->ty));
+        for (const Read& r : reads_)
+            if (r.kind == Read::Lanes) vector[r.home] += lanes * 4;
+        auto all = [](const int* n) { return n[H] + n[P] + 3 * n[I] + n[L]; };
+        return vector[I] * 2 <= scalar[I] * lanes && all(vector) * 2 <= all(scalar) * lanes;
+    }
+
+    IRBuilder in(Copies& c, int h) const { return IRBuilder(f_).collect(c.to[h], *c.seq[h]); }
+    Inst* copy(Copies& c, Inst* x) {
+        if (x->is_const()) return IRBuilder(f_).entry_const(x->ty, x->imm);
+        const int h = home(x);
+        if (h < 0) return x;
+        for (auto& [i, n] : c.made)
+            if (i == x) return n;
+        if (x->op == Op::Phi) fatal("internal: a phi of a loop nest without a copy");
+        Vec<Inst*> ops;
+        for (Inst* o : x->ops) ops.push_back(copy(c, o));
+        Inst* n = place(c, h, x, ops);
+        c.made.push_back({x, n});
+        return n;
+    }
+    Inst* place(Copies& c, int h, const Inst* x, const Vec<Inst*>& ops) {
+        Inst* n = clone_inst(f_, x);
+        n->drop_ub_flags();
+        for (Inst* o : ops) n->ops.push_back(o);
+        return in(c, h).put(n);
+    }
+    // The value in the k-th lane.
+    Inst* lane(Copies& c, Inst* x, int k, Vec<Pair<const Inst*, Inst*>>& made) {
+        if (!k || !varies(x)) return copy(c, x);
+        for (auto& [i, n] : made)
+            if (i == x) return n;
+        Inst* n = nullptr;
+        for (const Counter& t : counters_)
+            if (t.phi == x) n = in(c, home(x)).make(Op::Add, x->ty, {copy(c, x), IRBuilder(f_).entry_const(x->ty, t.step * k)});
+        if (!n) {
+            Vec<Inst*> ops;
+            for (Inst* o : x->ops) ops.push_back(lane(c, o, k, made));
+            n = place(c, home(x), x, ops);
+        }
+        made.push_back({x, n});
+        return n;
+    }
+
+    // The registers of a value, for a graph that does not compute it.
+    const Vec<Inst*>& parts_of(const Given& n) {
+        if (n.there) return g_[home(n.x)]->get(n.there, n.node->width);
+        if (const Carried* c = carried(n.x)) return n.x == c->phi ? c->parts : c->out;
+        return merge(n.x)->parts;
+    }
+    // What a block's graph starts from: scalars, loads, and registers of other blocks.
+    void prepare(int h, Copies& c) {
+        NeonGraph& g = *g_[h];
+        g.each_scalar([&](VNode* n) { n->scalar = copy(c, n->scalar); });
+        IRBuilder b = in(c, h);
+        for (const Read& r : reads_) {
+            if (r.home != h || r.kind == Read::Same) continue;
+            VNode* n = nullptr;
+            for (auto& [i, v] : values_[h])
+                if (i == r.load) n = v;
+            if (!n || !n->users) continue;
+            int w = int(ty_size(r.load->mem)), bytes = lanes_ * w;
+            Vec<Inst*>& out = n->parts[log2_of(w)];
+            if (r.kind == Read::Lanes) {
+                out = one_by_one(c, r.load, w, b);
+                continue;
+            }
+            Inst* a = copy(c, r.load->ops[0]);
+            Ty t = bytes == 4 ? Ty::F32 : bytes == 8 ? Ty::F64 : Ty::V128;
+            for (int k = 0; k < g.registers(w); ++k) {
+                Inst* l = b.load(t, t, k ? b.make(Op::Add, Ty::I64, {a, b.entry_const(Ty::I64, 16 * k)}) : a);
+                l->tbaa = r.load->tbaa;
+                out.push_back(t != Ty::V128 ? b.make(Op::Bitcast, Ty::V128, {l}) : l);
+            }
+        }
+        hand_over(h);
+    }
+    void hand_over(int h) {
+        for (const Given& n : givens_[h])
+            if (n.node->users) n.node->parts[log2_of(n.node->width)] = parts_of(n);
+    }
+    Vec<Inst*> one_by_one(Copies& c, Inst* load, int w, IRBuilder b) {
+        Vec<Inst*> words, out;
+        for (int k = 0; k < lanes_; ++k) {
+            Vec<Pair<const Inst*, Inst*>> made;
+            Inst* a = lane(c, load->ops[0], k, made);
+            Inst* x = b.load(w == 8 ? Ty::I64 : Ty::I32, load->mem, a);
+            x->tbaa = load->tbaa;
+            if (w < 8) x = b.make(Op::ZExt, Ty::I64, {x});
+            int bit = k * w % 8 * 8;
+            if (bit) words.back() = b.make(Op::Or, Ty::I64, {words.back(), b.make(Op::Shl, Ty::I64, {x, b.entry_const(Ty::I64, bit)})});
+            else words.push_back(x);
+        }
+        NeonGraph& g = *g_[home(load)];
+        for (Inst*& x : words) x = g.vop(b, ArmForm::FromGpr, Neon::dup[3], {x});
+        for (usize k = 0; k < words.size(); k += 2)
+            out.push_back(k + 1 < words.size() ? g.vop(b, ArmForm::Binary, Neon::zip1_d, {words[k], words[k + 1]}) : words[k]);
+        return out;
+    }
+
+    void transform() {
+        Block* now[Homes] = {};
+        Vec<Inst*> code[Homes], phis[Homes];
+        auto blocks = [&](bool vector) {
+            Copies c;
+            for (int h = 0; h < Homes; ++h) {
+                now[h] = at_[h] || h == L ? f_.new_block() : nullptr;
+                if (now[h]) now[h]->loop_depth = at_[h] ? at_[h]->loop_depth : 0, now[h]->vector_loop = vector;
+                code[h].clear(), phis[h].clear();
+                c.to[h] = now[h], c.seq[h] = &code[h];
+            }
+            return c;
+        };
+        auto phi = [&](int h, Ty t, InitList<Inst*> from) {
+            Inst* p = f_.new_inst(Op::Phi, t);
+            for (Inst* o : from) p->ops.push_back(o);
+            phis[h].push_back(p);
+            return p;
+        };
+        auto fill = [&](int h) {
+            for (Inst* i : phis[h]) now[h]->append(i);
+            for (Inst* i : code[h]) now[h]->append(i);
+        };
+        // The branches of the header, the block before the inner loop, and that loop, between their copies.
+        auto connect = [&](Copies& c) {
+            Inst *skip = guarded_ ? copy(c, at_[H]->terminator()->ops[0]) : nullptr, *again = copy(c, at_[I]->terminator()->ops[0]);
+            auto of = [&](Block* x) { return now[x == at_[P] ? P : x == at_[I] ? I : L]; };
+            Block* inner = at_[P] ? now[P] : now[I];
+            fill(H);
+            IRBuilder(f_, now[H]).end(skip, guarded_ ? of(at_[H]->succs[0]) : inner, guarded_ ? of(at_[H]->succs[1]) : nullptr);
+            if (at_[P]) fill(P), IRBuilder(f_, now[P]).end(nullptr, now[I]), now[P]->preds = {now[H]};
+            fill(I);
+            IRBuilder(f_, now[I]).end(again, of(at_[I]->succs[0]), of(at_[I]->succs[1]));
+            now[I]->preds = {at_[P] ? now[P] : now[H], now[I]};
+            if (guarded_) now[L]->preds = {now[H], now[I]};
+            else now[L]->preds = {now[I]};
+        };
+
+        // how many iterations, and what they write
+        Block *guard = f_.new_block(), *head = at_[H];
+        pre_->succs.replace(head, guard);
+        guard->preds = {pre_};
+        guard->loop_depth = pre_->loop_depth;
+        IRBuilder gb(f_, guard);
+        auto k64 = [&](i64 c) { return gb.entry_const(Ty::I64, c); };
+        auto wide = [&](Inst* x) { return x->ty == Ty::I64 ? x : gb.make(Op::SExt, Ty::I64, {x}); };
+        Inst* from = tested_->phi->ops[pre_idx_];
+        Inst* count = gb.make(Op::Sub, Ty::I64, {wide(bound_), wide(from)});
+        Inst* ok = gb.make(Op::And, Ty::I32, {gb.make(Op::Slt, Ty::I32, {from, bound_}), gb.make(Op::Sge, Ty::I32, {count, k64(steps_.back())})});
+        Copies first; // of addresses in the first iteration
+        Vec<Inst*> guard_code;
+        for (int h = 0; h < Homes; ++h) first.to[h] = guard, first.seq[h] = &guard_code;
+        for (const Counter& c : counters_) first.made.push_back({c.phi, c.phi->ops[pre_idx_]});
+        auto placed = [&] { // before what uses it
+            for (Inst* i : guard_code) guard->append(i);
+            guard_code.clear();
+        };
+        const i64 size = i64(ty_size(store_->mem));
+        Inst* d = copy(first, store_->ops[0]);
+        placed();
+        Inst* d_end = gb.make(Op::Add, Ty::I64, {d, gb.make(Op::Mul, Ty::I64, {count, k64(size)})});
+        auto apart = [&](IRBuilder& b, Inst* p, const Read& r, i64 more) {
+            Inst* bytes = r.kind == Read::Row ? b.make(Op::Mul, Ty::I64, {count, b.entry_const(Ty::I64, i64(ty_size(r.load->mem)))})
+                                              : b.entry_const(Ty::I64, i64(ty_size(r.load->mem)) + more);
+            return b.make(Op::Or, Ty::I32, {b.make(Op::Ule, Ty::I32, {b.make(Op::Add, Ty::I64, {p, bytes}), d}), b.make(Op::Uge, Ty::I32, {p, d_end})});
+        };
+        bool look = false;
+        for (const Read& r : reads_) {
+            if (!r.check) continue;
+            if (r.home == I || r.home == P) {
+                look = true;
+                continue;
+            }
+            u64 most = 0;
+            Inst* p = r.load->ops[0];
+            if (r.kind == Read::Lanes && small_table(p, &most)) p = p->ops[0];
+            p = copy(first, p);
+            placed();
+            ok = gb.make(Op::And, Ty::I32, {ok, apart(gb, p, r, i64(most))});
+        }
+        Vec<Inst*> at, ends; // the counters before and after the loop with vectors
+        for (const Counter& c : counters_) {
+            Inst* n = gb.make(Op::And, Ty::I64, {count, k64(-steps_[0])});
+            if (c.phi->ty == Ty::I32) n = gb.make(Op::Trunc, Ty::I32, {n});
+            if (c.step != 1) n = gb.make(Op::Mul, c.phi->ty, {n, gb.entry_const(c.phi->ty, c.step)});
+            at.push_back(c.phi->ops[pre_idx_]);
+            ends.push_back(gb.make(Op::Add, c.phi->ty, {at.back(), n}));
+        }
+        head->preds.set(pre_idx_, guard);
+
+        // a round of the inner loop that only looks at the addresses
+        Block* enter = guard;
+        if (look) {
+            Copies c = blocks(false);
+            for (Block* x : now)
+                if (x) x->loop_depth = pre_->loop_depth;
+            now[I]->loop_depth = pre_->loop_depth + 1;
+            now[I]->vector_loop = true; // it runs once: not worth vectors of its own
+            for (const Counter& k : counters_) c.made.push_back({k.phi, k.phi->ops[pre_idx_]});
+            Inst* good = gb.entry_const(Ty::I32, 1);
+            auto looked = [&](int h, Inst* so_far) {
+                IRBuilder b = in(c, h);
+                for (const Read& r : reads_)
+                    if (r.check && r.home == h) so_far = b.make(Op::And, Ty::I32, {so_far, apart(b, copy(c, r.load->ops[0]), r, 0)});
+                return so_far;
+            };
+            Inst* so_far = phi(I, Ty::I32, {looked(P, good)});
+            scalar_phis(c, phi);
+            add_operand(so_far, looked(I, so_far));
+            close_scalar_phis(c);
+            Inst* all = guarded_ ? phi(L, Ty::I32, {good, so_far->ops[1]}) : so_far->ops[1];
+            connect(c);
+            fill(L);
+            gb.end(ok, now[H], head);
+            now[H]->preds = {guard};
+            enter = now[L], ok = all;
+            head->preds.push_back(enter);
+            for (const Counter& k : counters_) add_operand(k.phi, k.phi->ops[pre_idx_]);
+        }
+        // the vector code
+        const bool several = steps_.size() > 1;
+        auto left = [&](IRBuilder& b, i64 bits) {
+            Inst* n = b.make(Op::And, Ty::I64, {count, b.entry_const(Ty::I64, bits)});
+            return b.make(Op::Ne, Ty::I32, {n, b.entry_const(Ty::I64, 0)});
+        };
+        auto outer_block = [&] {
+            Block* x = f_.new_block();
+            x->loop_depth = pre_->loop_depth;
+            return x;
+        };
+        Block* from_block = enter;
+        if (several) {
+            from_block = outer_block(), from_block->preds = {enter};
+            IRBuilder(f_, enter).end(ok, from_block, head);
+        }
+        for (usize s = 0; s < steps_.size(); ++s) {
+            if (!build(steps_[s])) fatal("internal: a vector step of a loop nest that is no longer one");
+            Copies c = blocks(true);
+            Block* behind = outer_block();
+            if (several) {
+                IRBuilder tb(f_, from_block);
+                tb.end(s ? left(tb, lanes_) : tb.make(Op::Sge, Ty::I32, {count, tb.entry_const(Ty::I64, lanes_)}), now[H], behind);
+                behind->preds = {from_block, now[L]};
+            } else {
+                IRBuilder(f_, enter).end(ok, now[H], head);
+                behind->preds = {now[L]};
+            }
+            for (int h = 0; h < Homes; ++h)
+                if (now[h]) g_[h]->begin(now[h], &code[h], guard);
+            Vec<Inst*> counters, next;
+            for (usize k = 0; k < counters_.size(); ++k) {
+                counters.push_back(s ? at[k] : phi(H, at[k]->ty, {at[k]}));
+                c.made.push_back({counters_[k].phi, counters[k]});
+            }
+            vector_round(c, phi);
+            IRBuilder lb = in(c, L);
+            Inst* more = nullptr;
+            for (usize k = 0; k < counters_.size(); ++k) {
+                Inst* n = lb.make(Op::Add, at[k]->ty, {counters[k], lb.entry_const(at[k]->ty, counters_[k].step * lanes_)});
+                next.push_back(s ? n : ends[k]);
+                if (s) continue;
+                add_operand(counters[k], n);
+                if (&counters_[k] == tested_) more = lb.make(Op::Ne, Ty::I32, {n, ends[k]});
+            }
+            connect(c);
+            fill(L);
+            now[H]->preds = {from_block};
+            if (s) IRBuilder(f_, now[L]).end(nullptr, behind);
+            else IRBuilder(f_, now[L]).end(more, now[H], behind), now[H]->preds.push_back(now[L]);
+            for (usize k = 0; k < counters_.size(); ++k)
+                at[k] = several ? IRBuilder(f_, behind).make(Op::Phi, at[k]->ty, {at[k], next[k]}) : next[k];
+            from_block = behind;
+        }
+        IRBuilder mb(f_, from_block);
+        mb.end(left(mb, steps_.back() - 1), head, exit_);
+        head->preds.push_back(from_block);
+        for (usize k = 0; k < counters_.size(); ++k) add_operand(counters_[k].phi, at[k]);
+        const usize old = pred_index(exit_, at_[L]);
+        exit_->preds.push_back(from_block);
+        for (Inst* p : exit_->phis()) add_operand(p, p->ops[old]);
+    }
+    // One round of the outer loop, with the inner loop in it.
+    template <class Phi> void vector_round(Copies& c, Phi& phi) {
+        prepare(H, c);
+        if (at_[P]) prepare(P, c);
+        for (Carried& k : carried_) {
+            const Vec<Inst*> start = g_[k.start_home]->get(k.start, size_of(k.phi->ty));
+            for (Inst* x : start) k.parts.push_back(phi(I, Ty::V128, {x}));
+        }
+        scalar_phis(c, phi);
+        prepare(I, c);
+        for (Carried& k : carried_) {
+            const int w = size_of(k.phi->ty);
+            if (k.whole) {
+                k.out = g_[I]->get(k.whole, w);
+                continue;
+            }
+            k.out = k.parts;
+            for (auto& [n, minus] : k.terms) g_[I]->accumulate(k.out, n, w, minus, true);
+        }
+        hand_over(I); // the sums, for what follows the loop
+        for (Carried& k : carried_)
+            for (usize r = 0; r < k.parts.size(); ++r) add_operand(k.parts[r], k.out[r]);
+        close_scalar_phis(c);
+        for (Merge& m : merges_)
+            for (usize k = 0; k < m.phi->ops.size(); ++k) { // the header comes first, if control comes from there
+                const usize op = guarded_ ? usize(find_pred(k)) : k;
+                const Vec<Inst*> x = g_[m.home[op]]->get(m.from[op], size_of(m.phi->ty));
+                for (usize r = 0; r < x.size(); ++r) {
+                    if (!k) m.parts.push_back(phi(L, Ty::V128, {}));
+                    add_operand(m.parts[r], x[r]);
+                }
+            }
+        for (Inst* p : at_[L]->phis())
+            if (!varies(p)) {
+                Inst* q = phi(L, p->ty, {});
+                for (usize k = 0; k < p->ops.size(); ++k) add_operand(q, copy(c, p->ops[guarded_ ? usize(find_pred(k)) : k]));
+                c.made.push_back({p, q});
+            }
+        prepare(L, c);
+        IRBuilder lb = in(c, L);
+        Inst* to = copy(c, store_->ops[0]);
+        const int size = int(ty_size(store_->mem)), bytes = lanes_ * size;
+        const Ty t = bytes == 4 ? Ty::F32 : bytes == 8 ? Ty::F64 : Ty::V128;
+        const Vec<Inst*> x = g_[L]->get(stored_, size);
+        for (usize k = 0; k < x.size(); ++k) {
+            Inst* a = k ? lb.make(Op::Add, Ty::I64, {to, lb.entry_const(Ty::I64, i64(16 * k))}) : to;
+            lb.store(t, a, t != Ty::V128 ? lb.make(Op::Bitcast, t, {x[k]}) : x[k])->tbaa = store_->tbaa;
+        }
+    }
+    // Which operand of a phi behind the inner loop is the k-th of its copy: there, the header comes first.
+    usize find_pred(usize k) const { return pred_index(at_[L], k ? at_[I] : at_[H]); }
+
+    // The inner loop's phis that are the same for every i.
+    template <class Phi> void scalar_phis(Copies& c, Phi& phi) {
+        Vec<Pair<const Inst*, Inst*>> made;
+        for (Inst* p : at_[I]->phis())
+            if (!varies(p)) made.push_back({p, phi(I, p->ty, {copy(c, p->ops[1 - self_])})});
+        for (auto& p : made) c.made.push_back(p);
+    }
+    void close_scalar_phis(Copies& c) {
+        for (Inst* p : at_[I]->phis())
+            if (!varies(p)) {
+                Inst* n = copy(c, p->ops[self_]);
+                add_operand(copy(c, p), n);
+            }
+    }
+};
 
 // Rows of statements: stores to neighbouring elements, and sums of many terms, that compute the same in each lane.
 class NeonRows {
@@ -1988,6 +2792,9 @@ class NeonRows {
 }
 
 bool vectorize_rows_neon(const Module& m, Function& f) { return NeonRows(m, f).run(); }
-bool vectorize_loops_neon(Function& f) { return NeonLoops(f).run(); }
+bool vectorize_loops_neon(Function& f) {
+    const bool nests = NeonNests(f).run();
+    return NeonLoops(f).run() || nests;
+}
 
 }
