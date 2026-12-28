@@ -6049,8 +6049,11 @@ void Parser::top_level() {
     bool lead_inline = false;
     usize lead_at = pos_;
     usize nl = 0;
-    for (; cxx() && lead_spec(nl); ++nl)
+    for (; cxx(); ++nl) {
+        if ((is_ident(S_alignas, nl) || is_ident(S__Alignas, nl)) && peek(nl + 1).kind == Tok::LParen) nl = closer(pos_ + nl + 1) - pos_;
+        else if (!lead_spec(nl)) break;
         lead_inline |= peek(nl).kind == Tok::KwInline;
+    }
     if (nl && peek(nl).kind == Tok::Ident && peek(nl + 1).kind == Tok::Lt) {
         const Entry* te = lookup(peek(nl).sym);
         if (te && te->kind == EntryKind::Template) {

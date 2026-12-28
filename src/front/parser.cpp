@@ -706,6 +706,16 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         }
         return k > from && t[k].kind == Tok::Lt && t[k - 1].kind == Tok::KwTemplate;
     };
+    auto in_template_decl = [&] {
+        usize k = cxx ? w : from;
+        for (int d = 0; k > from; --k) {
+            Tok kd = t[k - 1].kind;
+            if (kd == Tok::RParen || kd == Tok::RBrack) ++d;
+            else if ((kd == Tok::LParen || kd == Tok::LBrack) && --d < 0) return false;
+            else if (d == 0 && (kd == Tok::Semi || kd == Tok::LBrace || kd == Tok::RBrace || kd == Tok::Colon)) break;
+        }
+        return cxx && k < w && t[k].kind == Tok::KwTemplate;
+    };
     auto leads_decl = [&](bool param = false) {
         Tok k = w == from ? Tok::Semi : t[w - 1].kind;
         return k == Tok::Semi || k == Tok::LBrace || k == Tok::RBrace || (param && (k == Tok::LParen || k == Tok::Comma));
@@ -810,7 +820,17 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         if (prefix || !one_of_several(after)) return insert_alignas(t, from, w, at, sym_cleanup_mark, fn, prefix);
         for (const Token& x : marker_call(at, sym_cleanup_mark, fn)) t[w++] = x;
     };
-    auto place_aligned = [&](Token at, const Vec<Token>& arg, bool gnu_form, usize after, u32& fn_align) {
+    auto place_aligned = [&](Token at, const Vec<Token>& arg, bool gnu_form, usize after, LexResult::AttrRec& rec) {
+        auto literal = [&] {
+            Vec<Token> n;
+            for (const Token& x : arg)
+                if (x.kind != Tok::LParen && x.kind != Tok::RParen) n.push_back(x);
+            if (n.size() > 1 || (n.size() == 1 && n[0].kind != Tok::IntLit)) return false;
+            i64 a = n.empty() ? 16 : n[0].ival;
+            if (a <= 0 || (a & (a - 1))) fatal(at.loc(), "requested alignment %lld is not a power of 2", (long long)a);
+            rec.align = max(rec.align, u32(min<i64>(a, 1 << 30)));
+            return true;
+        };
         if (is_class_head()) {
             Vec<Token> m = marker_call(at, sym_alignas_mark, arg, true);
             align_mark.insert(align_mark.end(), m.begin(), m.end());
@@ -823,22 +843,20 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             else
                 for (const Token& x : marker_call(at, sym_alignas_mark, arg, true)) t[w++] = x;
         } else if (after_template_header()) {
+            literal();
         } else if (w > from && t[w - 1].kind == Tok::RParen) {
             usize k = w - 1;
             for (int d = 0; k > from; --k) {
                 d += t[k].kind == Tok::RParen ? 1 : t[k].kind == Tok::LParen ? -1 : 0;
                 if (d == 0) break;
             }
-            Vec<Token> n;
-            for (const Token& x : arg)
-                if (x.kind != Tok::LParen && x.kind != Tok::RParen) n.push_back(x);
-            if (k > from && t[k].kind == Tok::LParen && t[k - 1].kind == Tok::Ident && n.size() <= 1
-                && (n.empty() || n[0].kind == Tok::IntLit)) {
-                i64 a = n.empty() ? 16 : n[0].ival;
-                if (a <= 0 || (a & (a - 1))) fatal(at.loc(), "requested alignment %lld is not a power of 2", (long long)a);
-                if (a > 4096) fatal(at.loc(), "a function alignment above 4096 is not supported by FTLC yet");
-                fn_align = max(fn_align, u32(a));
+            if (k > from && t[k].kind == Tok::LParen && !literal() && t[k - 1].kind == Tok::Ident && !in_template_decl()) {
+                insert_alignas(t, from, w, at, sym_alignas_kw, arg, false);
+                rec.aligned = true;
             }
+        } else if (Tok next = after < t.size() ? t[after].kind : Tok::Eof;
+                   next != Tok::Assign && next != Tok::Semi && next != Tok::LBrace && in_template_decl()) {
+            literal();
         } else {
             bool prefix = leads_decl();
             if (!prefix && (t[w - 1].kind == Tok::Ident || t[w - 1].kind == Tok::RBrack)
@@ -865,6 +883,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     break;
             }
             insert_alignas(t, from, w, at, sym_alignas_kw, arg, prefix, false, colon);
+            rec.aligned = !colon;
         }
     };
     auto paren_arg = [&](usize& j) {
@@ -981,9 +1000,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     usize j = i + 1;
                     Vec<Token> arg = paren_arg(j);
                     i = j + 1;
-                    u32 fn_align = 0;
-                    place_aligned(at, arg, false, i, fn_align);
-                    if (fn_align) lx.attrs.push_back({.at = u32(w), .align = fn_align});
+                    LexResult::AttrRec rec;
+                    place_aligned(at, arg, false, i, rec);
+                    rec.at = u32(w);
+                    if (rec.align) lx.attrs.push_back(rec);
                     continue;
                 }
                 if (!kept.empty()) i += flush_kept(i, true);
@@ -1140,7 +1160,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 packed_mark = at;
                 packed_mark.sym = sym_packed_mark;
             }
-            if (aligned) place_aligned(at, align_arg, true, i, rec.align);
+            if (aligned) place_aligned(at, align_arg, true, i, rec);
             if (!cleanup_fn.empty()) place_cleanup(at, cleanup_fn, i);
             if (mode_bytes) {
                 bool prefix = leads_decl(true);
@@ -1170,7 +1190,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 place_vector_size(t, from, w, i, at, vsize, cxx ? sym_gvec_mark : sym_vsize_mark);
             }
             if (!class_head
-                && (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || rec.format || rec.nonnull
+                && (rec.fn || rec.isa || rec.align || rec.aligned || rec.init_prio || rec.alias || rec.section || rec.format || rec.nonnull
                     || init_fn[0] || init_fn[1] || host[0] || host[1] || host[2])) {
                 rec.at = u32(w);
                 lx.attrs.push_back(rec);
@@ -1433,8 +1453,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     }
                 }
                 i = j + 2;
-                if (aligned) place_aligned(t[i - 1], align_arg, false, i, rec.align);
-                if (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || init_fn[0] || init_fn[1]
+                if (aligned) place_aligned(t[i - 1], align_arg, false, i, rec);
+                if (rec.fn || rec.isa || rec.align || rec.aligned || rec.init_prio || rec.alias || rec.section || init_fn[0] || init_fn[1]
                     || host[0] || host[1] || host[2]) {
                     rec.at = u32(w);
                     lx.attrs.push_back(rec);

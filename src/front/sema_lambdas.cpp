@@ -521,6 +521,7 @@ void Parser::lambda_isa(Func* f, const Func* outer, usize from, usize to) {
         if (auto it = prog_.fn_low_isa.find(outer); it != prog_.fn_low_isa.end()) prog_.fn_low_isa[f] = it->second;
     if (lx_.attrs.empty() || in_runtime()) return;
     LexResult::AttrRec a = attrs_in(from, to);
+    align_function(f, a, from, to);
     if (auto it = std::ranges::upper_bound(lx_.attrs, from, {}, &LexResult::AttrRec::at);
         it != lx_.attrs.begin() && (std::prev(it)->fn & FnAttr::RaisesIsa) && !std::prev(it)->cls) {
         int d = 0;
