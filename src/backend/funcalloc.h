@@ -28,7 +28,15 @@ inline void place_call_hi_insts(Function& f) {
             if (h->op != Op::CallHi || b->insts[k - 1] == h->ops[0]) continue;
             usize c = k;
             while (c-- > 0 && b->insts[c] != h->ops[0]) {}
-            if (c >= k) fatal("internal: a call's second result outside the call's block in {}", f.name);
+            if (c >= k) {
+                Block* home = h->ops[0]->block;
+                b->erase_if([&](const Inst* i) { return i == h; });
+                --k;
+                usize at = 0;
+                while (home->insts[at] != h->ops[0]) ++at;
+                home->insert_at(at + 1, h);
+                continue;
+            }
             b->edit_insts([&](Vec<Inst*>& v) {
                 std::rotate(v.begin() + (c + 1), v.begin() + k,
                             v.begin() + (k + 1));

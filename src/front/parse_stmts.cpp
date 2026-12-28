@@ -893,13 +893,81 @@ Stmt* Parser::asm_blob(
     return asm_run(ops, direct, nslots, goto_slot, std::move(code), dual, labels, loc);
 }
 
+// `s` followed by the jumps of an asm goto: what target() gives is the number of the label, 0 for none.
+template <class F>
+Stmt* Parser::asm_gotos(Stmt* s, F&& target, const Vec<u32>& labels, SrcLoc loc) {
+    Stmt* b = block_of({s}, loc);
+    for (usize k = 0; k < labels.size(); ++k) {
+        Stmt* test = mk_stmt(StmtKind::If, loc);
+        test->expr = bin(ExprKind::Eq, cmp_type(), target(), int_lit(i64(k + 1), long_type, loc));
+        test->body = mk_stmt(StmtKind::Goto, loc);
+        test->body->label = labels[k];
+        b->list().push_back(test);
+    }
+    return b;
+}
+
+// Runs the code of an arm64 asm statement whose operands stay in their registers (see AsmOp::RegBlob). Its expression has
+// the inputs, a pointer to those that are not integers, and then the addresses of temporaries for the outputs.
+Stmt* Parser::asm_run_in_registers(Vec<AsmReg>& ops, int goto_reg, u64 changed, const String& code,
+                                   const Vec<u32>& labels, SrcLoc loc) {
+    Expr *seq = nullptr, *after = nullptr;
+    Vec<Expr*> ins, outs;
+    String in_regs, out_regs;
+    auto number = [](const AsmReg& x) { return char(x.kind == 'x' ? 32 + x.reg : x.reg); };
+    auto address = [&](Var* v) { return addr_of(var_ref(v, loc)); };
+    for (AsmReg& x : ops)
+        if (Expr*& e = x.o->e; x.out && x.kind != 'm' && e->is_lvalue() && e->kind != ExprKind::Var && !e->bit_width)
+            seq = comma(seq, pin_address(e, loc));
+    for (AsmReg& x : ops) {
+        Expr* e = x.o->e;
+        if (x.kind == 'i' || (x.kind != 'm' && !x.in)) continue;
+        if (x.kind == 'm' && !e->is_lvalue()) {
+            Var* v = new_temp(e->ty, loc);
+            seq = comma(seq, assign(var_ref(v, loc), e));
+            e = var_ref(v, loc);
+        }
+        bool bytes = x.raw || x.kind == 'x', narrow = x.kind == 'r' && e->ty->kind != TypeKind::Array && e->ty->size <= 4;
+        Type* ty = bytes ? Types::unqual(e->ty) : narrow ? int_type : long_type;
+        Var* t = new_temp(ty, loc);
+        seq = comma(seq, assign(var_ref(t, loc), bytes ? e : cast(x.kind == 'm' ? addr_of(e) : decay(e), ty)));
+        ins.push_back(bytes ? address(t) : var_ref(t, loc));
+        in_regs += number(x);
+    }
+    for (AsmReg& x : ops) {
+        Expr* e = x.o->e;
+        if (!x.out || x.kind == 'm') continue;
+        if (!e->is_lvalue()) fatal(loc, "an asm output operand must be an lvalue");
+        bool bytes = x.raw || x.kind == 'x';
+        Var* t = new_temp(bytes ? Types::unqual(e->ty) : long_type, loc);
+        outs.push_back(address(t));
+        out_regs += number(x);
+        Expr* v = var_ref(t, loc);
+        if (!bytes) v = cast(x.kind == 'f' || e->ty->kind == TypeKind::Bool ? cast(v, uchar_type) : v, e->ty);
+        after = comma(after, assign(e, v));
+    }
+    Var* target = labels.empty() ? nullptr : new_temp(long_type, loc);
+    if (target) outs.push_back(address(target)), out_regs += char(goto_reg);
+    String blob{char(ins.size()), char(outs.size())};
+    blob += in_regs + out_regs;
+    for (int k = 0; k < 64; k += 8) blob += char(changed >> k);
+    lx_.strings.push_back(blob + code);
+    Expr* call = mk(ExprKind::Syscall, long_type, loc);
+    call->ival = asm_imm(AsmOp::RegBlob, i64(lx_.strings.size() - 1) | i64(ins.size()) << asm_blob_inputs_shift);
+    for (Expr* e : ins) call->args().push_back(e);
+    for (Expr* e : outs) call->args().push_back(e);
+    seq = comma(seq, call);
+    if (after) seq = comma(seq, after);
+    Stmt* s = expr_stmt(cast(seq, void_type), loc);
+    return target ? asm_gotos(s, [&] { return var_ref(target, loc); }, labels, loc) : s;
+}
+
 // Runs the code of an asm statement. A `direct` one takes its operands in the registers of a call and returns its output;
 // any other gets the address of a buffer of `nslots` words, where each operand has its place.
 Stmt* Parser::asm_run(Vec<AsmReg>& ops, bool direct, usize nslots, usize goto_slot, String code, bool dual,
                       const Vec<u32>& labels, SrcLoc loc) {
     using Op = AsmReg;
     auto arg_pos = [&](int r) {
-        if constexpr (arch_info.arch == Arch::A64) return r;
         constexpr int arg_regs[] = {0, 7, 6, 2, 10, 8, 9};
         for (int k = 0; k < 7; ++k)
             if (arg_regs[k] == r) return k;
@@ -982,16 +1050,7 @@ Stmt* Parser::asm_run(Vec<AsmReg>& ops, bool direct, usize nslots, usize goto_sl
         if (x.raw || x.kind == 'x') seq = comma(seq, assign(e, slot_as(x.slot, e->ty)));
     }
     Stmt* s = expr_stmt(cast(seq, void_type), loc);
-    if (labels.empty()) return s;
-    Stmt* b = block_of({s}, loc);
-    for (usize k = 0; k < labels.size(); ++k) {
-        Stmt* test = mk_stmt(StmtKind::If, loc);
-        test->expr = bin(ExprKind::Eq, cmp_type(), slot(goto_slot), int_lit(i64(k + 1), long_type, loc));
-        test->body = mk_stmt(StmtKind::Goto, loc);
-        test->body->label = labels[k];
-        b->list().push_back(test);
-    }
-    return b;
+    return labels.empty() ? s : asm_gotos(s, [&] { return slot(goto_slot); }, labels, loc);
 }
 
 // arm64. Registers are named without '%' in the text, so an explicit one is known from the clobbers and register variables only.
@@ -1113,21 +1172,24 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
     };
     if (!outline && std::ranges::any_of(ops, [](const Op& x) { return !x.sym.empty(); })) return again();
     if (outline) used |= 1u << 30; // a call in the code changes it
-    // The registers that a call may change come first. x18 is the platform's, x29 and x30 are the frame's.
+    // The registers that a call may change come first, those that the code generator needs itself last. x18 is the
+    // platform's, x29 and x30 are the frame's.
+    constexpr u32 own = 7u << 15 | 7u << 29, own_fp = 7u << 29; // x15 to x17, v29 to v31
     auto take = [&] {
-        for (int r = 0; r < 29; ++r)
-            if (r != 18 && !(used >> r & 1)) return used |= 1u << r, r;
+        for (int k = 0; k < 28; ++k)
+            if (int r = k < 15 ? k : k < 25 ? k + 4 : k - 10; !(used >> r & 1)) return used |= 1u << r, r;
         unsupported("too many register operands");
         return 0;
     };
     auto take_fp = [&](int top) {
         for (int k = 0; k < 32; ++k)
-            if (int r = k < 8 ? k : k < 24 ? k + 8 : k - 16; r < top && !(used_fp >> r & 1)) return used_fp |= 1u << r, r;
+            if (int r = k < 8 ? k : k < 21 ? k + 8 : k < 29 ? k - 13 : k; r < top && !(used_fp >> r & 1)) return used_fp |= 1u << r, r;
         unsupported("too many vector register operands");
         return 0;
     };
     usize nslots = 0;
-    bool direct = !outline && labels.empty(), one_out = false;
+    bool in_regs = !outline && !(used & 7u << 29);
+    u32 inputs = 0, outputs = 0, inputs_fp = 0, outputs_fp = 0;
     for (Op& x : ops) {
         if (x.kind == 'i') continue;
         if (x.match >= 0) x.reg = ops[x.match].reg;
@@ -1136,24 +1198,35 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
         bool wide = x.kind == 'x' && x.o->e->ty->size == 16;
         x.slot = nslots = wide ? (nslots + 1) & ~usize{1} : nslots;
         nslots += wide ? 2 : 1;
-        direct &= (x.kind == 'r' || x.kind == 'm') && !x.raw && (x.reg < 7 || !(x.kind == 'm' || x.in));
-        if (x.kind == 'r' && x.out) direct &= !one_out, one_out = true;
+        if (x.kind == 'f') continue;
+        bool fp = x.kind == 'x';
+        u32 bit = 1u << x.reg;
+        in_regs &= !(bit & (fp ? own_fp : own | 1u << 18)) && ((!fp && !x.raw) || x.o->e->ty->size >= 4);
+        for (auto [does, set] : {Pair{x.kind == 'm' || x.in, fp ? &inputs_fp : &inputs},
+                                 Pair{x.kind != 'm' && x.out, fp ? &outputs_fp : &outputs}})
+            if (does) in_regs &= !(*set & bit), *set |= bit;
     }
-    direct &= !(used & callee_saved) && !(used_fp & callee_saved_fp);
-    if (direct) nslots = 0;
+    u32 changed = used & ~(inputs & ~outputs), changed_fp = used_fp & ~(inputs_fp & ~outputs_fp);
+    usize flags = usize(std::ranges::count_if(ops, [](const Op& x) { return x.kind == 'f'; })) + !labels.empty();
+    in_regs &= flags <= usize(std::popcount(~(used | own | 1u << 18)));
     usize goto_slot = nslots;
     if (!labels.empty()) ++nslots;
     auto x_reg = [](int r) { return "x" + std::to_string(r); };
     int base = -1, temp = -1;
-    if (!labels.empty() || std::ranges::any_of(ops, [](const Op& x) { return x.kind == 'f'; })) temp = take();
-    if (nslots || used & callee_saved || used_fp & callee_saved_fp) base = take();
+    if (in_regs) {
+        nslots = 0;
+        for (Op& x : ops)
+            if (x.kind == 'f') changed |= 1u << (x.reg = take());
+        if (!labels.empty()) changed |= 1u << (temp = take());
+    } else if (!labels.empty() || std::ranges::any_of(ops, [](const Op& x) { return x.kind == 'f'; })) temp = take();
+    if (!in_regs && (nslots || used & callee_saved || used_fp & callee_saved_fp)) base = take();
     auto at = [&](usize slot, int reg) { return ", [" + x_reg(reg) + ", " + std::to_string(slot * 8) + "]\n"; };
     String text;
     Vec<Pair<String, usize>> saves; // and restores, in this order, with the base last
     for (int r = 8; r < 16; ++r)
-        if (used_fp >> r & 1) saves.push_back({"d" + std::to_string(r), nslots++});
+        if (!in_regs && used_fp >> r & 1) saves.push_back({"d" + std::to_string(r), nslots++});
     for (int r = 19; r < 31; ++r)
-        if (used >> r & 1 && r != base) saves.push_back({x_reg(r), nslots++});
+        if (!in_regs && used >> r & 1 && r != base) saves.push_back({x_reg(r), nslots++});
     if (base >= 19) text += "str " + x_reg(base) + at(nslots, 0), saves.push_back({x_reg(base), nslots++});
     if (base > 0) text += "mov " + x_reg(base) + ", x0\n";
     for (auto& [reg, slot] : saves)
@@ -1163,7 +1236,7 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
         return op + vec_name(x, "bhsdq"[std::countr_zero(x.o->e->ty->size)]) + at(x.slot, base);
     };
     for (const Op& x : ops) {
-        if (direct) break;
+        if (in_regs) break;
         if (x.kind == 'm' || (x.kind == 'r' && x.in)) text += "ldr " + x_reg(x.reg) + at(x.slot, base);
         if (x.kind == 'x' && x.in) text += vec_move(x, "ldr ");
     }
@@ -1222,12 +1295,14 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
         text += "mov " + x_reg(temp) + ", 0\nb .Lftl_out\n";
         for (usize k = 0; k < labels.size(); ++k)
             text += ".Lftl_goto" + std::to_string(k) + ": mov " + x_reg(temp) + ", " + std::to_string(k + 1) + "\nb .Lftl_out\n";
-        text += ".Lftl_out: str " + x_reg(temp) + at(goto_slot, base);
+        text += ".Lftl_out:\n";
+        if (!in_regs) text += "str " + x_reg(temp) + at(goto_slot, base);
     }
     for (const Op& x : ops) { // nothing here changes the flags
-        if (x.kind == 'f') text += "cset " + x_reg(temp) + ", " + x.cc + "\nstr " + x_reg(temp) + at(x.slot, base);
-        if (x.kind == 'r' && x.out && !direct) text += "str " + x_reg(x.reg) + at(x.slot, base);
-        if (x.kind == 'r' && x.out && direct && x.reg) text += "mov x0, " + x_reg(x.reg) + "\n";
+        if (x.kind == 'f') text += "cset " + x_reg(in_regs ? x.reg : temp) + ", " + x.cc + "\n";
+        if (in_regs) continue;
+        if (x.kind == 'f') text += "str " + x_reg(temp) + at(x.slot, base);
+        if (x.kind == 'r' && x.out) text += "str " + x_reg(x.reg) + at(x.slot, base);
         if (x.kind == 'x' && x.out) text += vec_move(x, "str ");
     }
     for (auto& [reg, slot] : saves) text += "ldr " + reg + at(slot, base);
@@ -1251,8 +1326,9 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
     if (!outline && (err.starts_with("undefined label") || err.contains("in a literal is not supported")
                      || (err.empty() && expanded.contains("blr")))) return again();
     if (!err.empty()) unsupported(err + " in \"" + tmpl + "\"");
+    if (in_regs) return asm_run_in_registers(ops, temp, changed | u64(changed_fp) << 32, code, labels, loc);
     if (outline) asm_host(exchange(code, {}), std::move(refs), loc);
-    return asm_run(ops, direct, nslots, goto_slot, std::move(code), false, labels, loc);
+    return asm_run(ops, false, nslots, goto_slot, std::move(code), false, labels, loc);
 }
 
 void Parser::define_asm_functions() {

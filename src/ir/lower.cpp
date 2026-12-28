@@ -909,6 +909,44 @@ class Lowerer {
         c->imm = asm_imm(k, i64(width));
         return c;
     }
+    // Parser::asm_run_in_registers: values and pointers to values, then where the outputs go.
+    Inst* asm_in_registers(const Expr* e, Inst* c) {
+        usize n = usize(asm_imm_arg(e->ival) >> asm_blob_inputs_shift);
+        const String& blob = sh_.mod.strings[asm_imm_arg(e->ival) & 0x7FFFFFFF];
+        auto args = e->cargs();
+        auto type = [&](usize k) {
+            u32 size = args[k]->ty->base->size;
+            if (blob[2 + k] < 32) return size == 4 ? Ty::I32 : Ty::I64;
+            return size == 4 ? Ty::F32 : size == 8 ? Ty::F64 : Ty::V128;
+        };
+        Vec<Inst*> to;
+        for (usize k = 0; k < args.size(); ++k) {
+            Inst* v = value(args[k]);
+            if (k >= n) {
+                to.push_back(v);
+                continue;
+            }
+            if (args[k]->ty->is_ptr()) {
+                Ty mem = type(k);
+                v = emit(Op::Load, mem, {v});
+                v->mem = mem;
+                if (mem == Ty::I32) v = emit(Op::ZExt, Ty::I64, {v});
+            }
+            c->ops.push_back(v);
+        }
+        c->ty = Ty::None;
+        c->block = cur_;
+        cur_->insts.push_back(c);
+        for (usize k = 0; k < to.size(); ++k) {
+            Ty mem = type(n + k);
+            Inst* v = emit(Op::CallHi, mem == Ty::I32 ? Ty::I64 : mem, {c});
+            v->imm = i64(k);
+            f_->has_call_hi = true;
+            if (mem == Ty::I32) v = emit(Op::Trunc, Ty::I32, {v});
+            emit(Op::Store, Ty::None, {to[k], v})->mem = mem;
+        }
+        return iconst(0, Ty::I64);
+    }
     u8 tbaa_of(const Expr* e, const Type* t) const {
         if (t->atomic || t->vol) return TbaaAny;
         if (!tbaa_) return vec_tbaa_ && vec_header(e) && t->size == 8 ? TbaaHdr : TbaaAny;
@@ -3311,6 +3349,7 @@ class Lowerer {
                         if (!all) all = std::make_unique<decltype(sh_.mod.asm_fixes)::element_type>();
                         (*all)[f_] = std::move(fixes);
                     }
+                if (asm_imm_kind(e->ival) == AsmOp::RegBlob) return asm_in_registers(e, c);
                 for (Expr* a : e->cargs()) c->ops.push_back(value(a));
                 c->block = cur_;
                 cur_->insts.push_back(c);

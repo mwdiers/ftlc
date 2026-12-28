@@ -170,7 +170,30 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
     static bool calls(const Inst* i) {
-        return i->op == Op::Call || i->op == Op::Syscall || (i->op == Op::MemCopy && i->imm >= 128);
+        return i->op == Op::Call || (i->op == Op::Syscall && asm_kind(i) != AsmOp::RegBlob)
+            || (i->op == Op::MemCopy && i->imm >= 128);
+    }
+    // An asm statement in registers holds them at the odd position behind it: an operand that ends there may share its
+    // register with an output, a value that lives on may not, unless it is the input that the register has.
+    RegMask asm_mask(const Inst* i, bool all) const {
+        AsmRegs r = asm_regs(mod_.strings, i);
+        RegMask m = r.changed;
+        for (u32 k = 0; all && k < r.n_in; ++k) m |= RegMask{1} << r.in[k];
+        return m;
+    }
+    void compute_scratch_points() {
+        scratch_points_.clear();
+        alloc_scratch_.clear();
+        for (Inst* i : fixed_insts_) {
+            if (!is_asm(i, AsmOp::RegBlob)) continue;
+            AsmRegs r = asm_regs(mod_.strings, i);
+            i32 at = pos_[i->id] + 1;
+            scratch_points_.push_back({at, asm_mask(i, true)});
+            if (r.changed) alloc_scratch_.push_back({at, -1, r.changed, 0});
+            for (u32 k = 0; k < r.n_in; ++k)
+                if (RegMask m = RegMask{1} << r.in[k]; !(r.changed & m))
+                    alloc_scratch_.push_back({at, folded(i->ops[k]->id) ? -1 : i->ops[k]->id, m, m});
+        }
     }
     static bool fixed_reg_op(Op op) { return op == Op::Call || op == Op::Syscall || op == Op::MemCopy; }
     RegMask allowed_regs(Ty t, const RegMask* cls) const {
@@ -198,7 +221,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
             && !folded(i->ops[0]->id))
             iv.add_hint(i->ops[0]->id);
         if (calls(i) && i->op != Op::MemCopy) iv.fixed_hint = i8(is_fp(i->ty) ? V : 0);
-        if (i->op == Op::CallHi) iv.fixed_hint = i8(result_reg(i->ops[0], i));
+        if (i->op == Op::CallHi)
+            iv.fixed_hint = i->ops[0]->op == Op::Syscall ? i8(asm_regs(mod_.strings, i->ops[0]).out[i->imm])
+                                                        : i8(result_reg(i->ops[0], i));
         if (i->op == Op::VOp) {
             NeonForm form = neon_form(i->imm);
             if ((form == NeonForm::Tied || form == NeonForm::InsertGpr || form == NeonForm::TableTied) && !i->ops.empty() && !folded(i->ops[0]->id))
@@ -211,6 +236,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
         };
         if (i->op == Op::Ret)
             for (usize k = 0; k < i->ops.size() && k < 2; ++k) hint(i->ops[k], result_reg(i->ops[0], k ? i->ops[1] : nullptr));
+        if (is_asm(i, AsmOp::RegBlob))
+            for (usize k = 0; k < i->ops.size(); ++k) hint(i->ops[k], asm_regs(mod_.strings, i).in[k]);
         if (i->op == Op::Call) {
             u32 n[3] = {};
             for (Inst* o : i->ops)
@@ -377,6 +404,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void finish_allocation() {
         for (i32 l : loc_)
             if (l >= 0) used_mask_ |= RegMask{1} << l;
+        for (const Inst* i : fixed_insts_)
+            if (is_asm(i, AsmOp::RegBlob)) used_mask_ |= asm_mask(i, true) & rf_->all_mask;
         remat_.assign(usize(f_.next_id), 0);
         for (Inst* i : insts_of(f_))
             if (rematerializable(i) && skip_[i->id] == Fold::None && is_slot(loc_[i->id]))
@@ -490,6 +519,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (i->dead) return false;
                 if (i->op == Op::Call) return !tail_call(i);
                 if (i->op == Op::Phi) return false;
+                if (is_asm(i, AsmOp::RegBlob) && asm_mask(i, true) & rf_->all_mask & ~rf_->caller_saved) return true;
                 return (skip_[i->id] == Fold::None && (i->op == Op::Alloca || reads_frame(i)));
             });
             for (Block* s : b->succs) {
@@ -1012,6 +1042,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     fold_reader(i->ops[0], Fold::Operand);
             }
         compute_positions();
+        compute_scratch_points();
         build_intervals(compute_live_out());
     }
 
@@ -1941,8 +1972,22 @@ class FuncGen : public FuncAlloc<FuncGen> {
         restore_after_call(i);
     }
 
+    void asm_in_registers(Inst* i) {
+        AsmRegs r = asm_regs(mod_.strings, i);
+        Vec<PMove> moves;
+        for (usize k = 0; k < i->ops.size(); ++k) moves.push_back({r.in[k], loc_of(i->ops[k]), i->ops[k]});
+        parallel(moves);
+        for (char c : r.code) a_.code.push_back(u8(c));
+        moves.clear();
+        const Vec<Inst*>& v = i->block->insts;
+        for (usize k = at_ + 1; k < v.size() && v[k]->op == Op::CallHi && v[k]->ops[0] == i; ++k)
+            if (Inst* h = v[k]; !h->dead && live(h)) moves.push_back({loc_[h->id], r.out[h->imm], h});
+        parallel(moves);
+    }
+
     void asm_op(Inst* i) {
         AsmOp k = asm_kind(i);
+        if (k == AsmOp::RegBlob) return asm_in_registers(i);
         i64 arg = asm_arg(i);
         usize n = i->ops.size();
         Vec<PMove> moves;
@@ -2073,7 +2118,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
 
     void inst(Inst* i) {
         if (i == paired_ || post_[i->id]) return;
-        if (is_vec_ty(i->ty) && i->op != Op::Load && i->op != Op::Phi) {
+        if (is_vec_ty(i->ty) && i->op != Op::Load && i->op != Op::Phi && i->op != Op::CallHi) {
             if (live(i)) vector(i);
             return;
         }
@@ -2106,6 +2151,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 return;
             case Op::Call: call(i); return;
             case Op::Syscall:
+                if (!calls(i)) return asm_op(i);
                 save_before_call(i);
                 asm_op(i);
                 return restore_after_call(i);
@@ -2122,7 +2168,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 edge_moves(i->block, i->block->succs[0], true);
                 if (wrap_ && framed_ && restore_at_[i->block->id]) epilogue(false);
                 return jump(i->block, i->block->succs[0]);
-            case Op::CallHi: return;
+            case Op::CallHi:
+                if (const Inst* p = at_ ? i->block->insts[at_ - 1] : nullptr; i->ops[0]->op == Op::Syscall && p != i->ops[0]
+                    && !(p && p->op == Op::CallHi && p->ops[0] == i->ops[0]))
+                    fatal("internal: a64: an asm output away from its statement in {}", codegen_fn);
+                return;
             case Op::CondBr: return cond_branch(i);
             case Op::Switch: return jump_table(i);
             case Op::Ret:
