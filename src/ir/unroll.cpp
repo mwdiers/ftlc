@@ -1723,6 +1723,93 @@ bool walk_single_addresses(Function& f) {
     return changed;
 }
 
+// for (...; i++) { if (base[i]) ... }: when a branch waits for base[i] and the loop goes on behind it, walk a pointer that moves on
+// right after the load. After a wrong guess the next address is then ready, while i++ at the end of the loop is only just fetched.
+// The pointer takes the register of the base.
+bool walk_ahead_of_branches(Function& f) {
+    Vec<Pair<Inst*, Block*>> counters;
+    for (Block* h : f.blocks)
+        if (h->preds.size() == 2)
+            for (Inst* p : h->phis())
+                if ((p->ty == Ty::I64 || p->ty == Ty::I32)
+                    && any_of(p->ops, [&](const Inst* o) { return o->op == Op::Add && o->ops[0] == p && o->ops[1]->is_const(); }))
+                    counters.push_back({p, h});
+    if (counters.empty()) return false;
+    compute_rpo(f);
+    compute_dominators(f);
+    UseLists uses;
+    uses.build(f);
+    Vec<Block*> body;
+    Vec<u8> in;
+    bool changed = false;
+    for (auto [iv, h] : counters) {
+        usize back = is_back_edge(h, h->preds[0]) ? 0 : 1;
+        Block* latch = h->preds[back];
+        Block* pre = h->preds[1 - back];
+        Inst* next = iv->ops[back];
+        if (!dominates(h, latch) || is_back_edge(h, pre) || pre->succs.size() != 1 || next->op != Op::Add || next->ops[0] != iv
+            || !next->ops[1]->is_const() || (iv->ty == Ty::I32 && !next->nsw))
+            continue;
+        i64 step = next->ops[1]->imm;
+        Inst* addr = nullptr;
+        Inst* base = nullptr;
+        i64 shift = 0;
+        usize addresses = 0;
+        auto address_of = [&](const Inst* x, i64 k) {
+            for (Inst* u : uses.of(x))
+                if (u->op == Op::Add && u->ty == Ty::I64 && u != next && !u->ops[1]->is_const() && u->ops[0] != u->ops[1]
+                    && any_of(uses.of(u), [&](const Inst* m) { return (m->op == Op::Load || m->op == Op::Store) && m->ops[0] == u; }))
+                    ++addresses, addr = u, base = u->ops[u->ops[0] == x ? 1 : 0], shift = k;
+        };
+        auto addresses_of = [&](const Inst* x) {
+            address_of(x, 0);
+            for (const Inst* u : uses.of(x))
+                if (u->op == Op::Shl && u->ops[0] == x && u->ops[1]->is_const() && u->ops[1]->imm > 0 && u->ops[1]->imm <= 4)
+                    address_of(u, u->ops[1]->imm);
+        };
+        if (iv->ty == Ty::I64) addresses_of(iv);
+        else
+            for (const Inst* u : uses.of(iv))
+                if (u->op == Op::SExt && u->ty == Ty::I64) addresses_of(u);
+        if (addresses != 1 || base->is_const()) continue;
+        in.assign(f.blocks.size() + 1, 0);
+        loop_body(h, {latch}, body, in);
+        Block* b = addr->block;
+        const Inst* t = b->insts.back();
+        if (!in[b->id] || b == latch || !dominates(b, latch) || t->op != Op::CondBr || in[base->block->id]
+            || any_of(uses.of(base), [&](const Inst* u) { return u != addr && in[u->block->id]; }))
+            continue;
+        Inst* load = uses.of(addr).b[0];
+        i64 move = step * (i64{1} << shift);
+        if (uses.of(addr).end() - uses.of(addr).begin() != 1 || load->op != Op::Load || load->block != b || is_ivec_ty(load->mem)
+            || move < -256 || move > 255 || move == 0)
+            continue;
+        auto waits = [&](auto& self, const Inst* v, int depth) -> bool {
+            if (v == load) return true;
+            return v->block == b && v->op != Op::Phi && depth > 0
+                && any_of(v->ops, [&](const Inst* o) { return self(self, o, depth - 1); });
+        };
+        if (!waits(waits, t->ops[0], 8)) continue;
+        IRBuilder P = IRBuilder(f).before_terminator(pre);
+        Inst* first = iv->ops[1 - back];
+        if (first->is_const()) first = P.entry_const(Ty::I64, first->imm * (i64{1} << shift));
+        else {
+            if (iv->ty == Ty::I32) first = P.make(Op::SExt, Ty::I64, {first});
+            if (shift) first = P.make(Op::Shl, Ty::I64, {first, P.entry_const(Ty::I64, shift)});
+        }
+        first = first->is_const(0) ? base : P.make(Op::Add, Ty::I64, {base, first});
+        Inst* p = f.new_inst(Op::Phi, Ty::I64);
+        p->ops = {first, first};
+        h->insert_at(0, p);
+        Inst* pn = IRBuilder(f).at_index(b, b->index_of(load) + 1).make(Op::Add, Ty::I64, {p, P.entry_const(Ty::I64, move)});
+        set_operand(p, back, pn);
+        set_operand(load, 0, p);
+        changed = true;
+    }
+    if (changed) eliminate_dead_code(f);
+    return changed;
+}
+
 bool rebase_latch_counters(Function& f) {
     auto counter_of = [](const Inst* x) -> const Inst* {
         if (x->op != Op::Add || (x->ty != Ty::I64 && x->ty != Ty::I32) || !x->ops[1]->is_const()) return nullptr;
