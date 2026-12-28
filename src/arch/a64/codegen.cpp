@@ -242,9 +242,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             && !folded(i->ops[0]->id))
             iv.add_hint(i->ops[0]->id);
         if (calls(i) && i->op != Op::MemCopy) iv.fixed_hint = i8(is_fp(i->ty) ? V : 0);
-        if (i->op == Op::CallHi)
-            iv.fixed_hint = i->ops[0]->op == Op::Syscall ? i8(asm_regs(mod_.strings, i->ops[0]).out[i->imm])
-                                                        : i8(result_reg(i->ops[0], i));
+        if (i->op == Op::CallHi) iv.fixed_hint = i8(result_reg(i->ops[0], i));
         if (i->op == Op::VOp) {
             NeonForm form = neon_form(i->imm);
             if ((form == NeonForm::Tied || form == NeonForm::InsertGpr || form == NeonForm::TableTied) && !i->ops.empty() && !folded(i->ops[0]->id))
@@ -1191,8 +1189,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (ret_too) a_.ins(ret());
     }
 
-    static i32 result_reg(const Inst* first, const Inst* second) {
+    i32 result_reg(const Inst* first, const Inst* second) const {
         if (!second) return is_fp(first->ty) ? V : 0;
+        if (first->op == Op::Syscall) return asm_regs(mod_.strings, first).out[second->imm];
         bool same = is_fp(first->ty) == is_fp(second->ty);
         return (is_fp(second->ty) ? V : 0) + (same ? 1 : 0);
     }
@@ -2014,6 +2013,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
 
+    // In a loop, a call through a pointer finds the function itself and does not go through the dispatcher.
+    bool look_up(const Inst* i) {
+        if (!optimized_ || i->block->loop_depth == 0 || !i->callee->fnptr_bits) return false;
+        i32 id = pointer_register(i->callee);
+        if (id < 0) return false;
+        out_.lookups.push_back({u32(a_.pos()), i->callee});
+        a_.ins(adr(S1, 0));
+        a_.ins(add_imm(1, S1, S1, 0));
+        a_.ins(table_index(u32(id), i->callee->fnptr_bits));
+        table_lookup(a_, u32(id));
+        return true;
+    }
     void call(Inst* i) {
         if (!i->callee) fatal("internal: a64: call without a callee in {}", codegen_fn);
         save_before_call(i);
@@ -2037,19 +2048,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         parallel(moves);
         Inst* r = next_inst(i);
         bool host_int = dirty_result(i);
-        bool lookup = optimized_ && i->block->loop_depth > 0 && i->callee->fnptr_bits && pointer_register(i->callee) >= 0;
-        auto look_up = [&] {
-            u32 id = u32(pointer_register(i->callee));
-            out_.lookups.push_back({u32(a_.pos()), i->callee});
-            a_.ins(adr(S1, 0));
-            a_.ins(add_imm(1, S1, S1, 0));
-            a_.ins(table_index(id, i->callee->fnptr_bits));
-            table_lookup(a_, id);
-        };
         if (tail_call(i)) {
             epilogue(false);
-            if (lookup) {
-                look_up();
+            if (look_up(i)) {
                 a_.ins(br(S1));
             } else {
                 out_.calls.push_back({u32(a_.pos()), i->callee});
@@ -2058,8 +2059,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             tail_ret_ = r;
             return;
         }
-        if (lookup) {
-            look_up();
+        if (look_up(i)) {
             a_.ins(blr(S1));
         } else {
             out_.calls.push_back({u32(a_.pos()), i->callee});
@@ -3376,16 +3376,6 @@ void Executable::write(const char* path) {
     link.debug = opts_.debug, link.input = opts_.input, link.cxx = opts_.cxx;
     link.symbols = opts_.symbols;
     Vec<u8> text = std::move(s_->entry.a.code);
-    auto add = [&](usize base, const Vec<DataFix>& data, const Vec<CallFix>& calls, const IR::Function* f) {
-        for (const DataFix& d : data) {
-            i32 index = d.index < 0 && !d.is_string ? f->local_const_globals[-1 - d.index] : d.index;
-            link.relocs.push_back({u32(base + d.at), d.kind,
-                                   d.is_string, index, d.addend});
-        }
-        for (const CallFix& c : calls)
-            link.relocs.push_back({u32(base + c.at), c.kind, false, -1, c.addend, c.target});
-    };
-    add(0, s_->entry.data, s_->entry.calls, nullptr);
     // An arm of a dispatcher that only jumps on is not needed: whoever wants it gets the function behind it.
     auto behind = [](const Function* f) -> Function* {
         const auto* fc = static_cast<const FuncCode*>(f->code);
@@ -3402,11 +3392,21 @@ void Executable::write(const char* path) {
         Vec<CallFix> entries;
     };
     Vec<Table> tables;
+    UnorderedMap<const Function*, usize> table_of;
+    Vec<CallFix> lookups;
+    auto add = [&](usize base, const Vec<DataFix>& data, const Vec<CallFix>& calls, const IR::Function* f) {
+        for (const DataFix& d : data) {
+            i32 index = d.index < 0 && !d.is_string ? f->local_const_globals[-1 - d.index] : d.index;
+            link.relocs.push_back({u32(base + d.at), d.kind,
+                                   d.is_string, index, d.addend});
+        }
+        for (const CallFix& c : calls)
+            link.relocs.push_back({u32(base + c.at), c.kind, false, -1, c.addend, c.target});
+    };
+    add(0, s_->entry.data, s_->entry.calls, nullptr);
     for (const Function* f : m.funcs)
         if (const auto* fc = static_cast<const FuncCode*>(f->code); fc && !fc->a.code.empty()) link.code_align = max(link.code_align, f->align);
     usize start = text_start(link.code_align);
-    UnorderedMap<const Function*, usize> table_of;
-    Vec<CallFix> lookups;
     for (usize k = 0; k < m.funcs.size(); ++k) {
         Unique<FuncCode> owned(static_cast<FuncCode*>(m.funcs[k]->code));
         m.funcs[k]->code = nullptr;

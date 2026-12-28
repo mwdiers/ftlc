@@ -264,6 +264,8 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     if (f->runtime && cxx() && !args.empty() && e->ty->is_ptr() && !(e->ty->pcv & Type::cv_const) && !in_runtime()
         && c_const_result(f) && (decayed_type(args[0])->pcv & Type::cv_const))
         e->ty = ptr(Types::qual(e->ty->base, e->ty->pcv | Type::cv_const));
+    Vec<Expr*> given; // the arguments before they are packed, if the function may turn out to be assembly
+    const bool maybe_asm = packs_varargs(f) && !unevaluated() && !f->runtime && !f->body && fn_;
     for (usize i = 0; i < args.size(); ++i) {
         if (i < ps.size() && ps[i]->kind == TypeKind::Ptr && cxx() && user)
             check_qual_drop(args[i], ps[i]);
@@ -283,6 +285,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                     break;
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
+        if (maybe_asm) given.push_back(args[i]);
     }
     // A lane or immediate of <arm_neon.h>: an error in unused functions too, which are not lowered.
     if (static const u32 vnimm = interner().intern("__builtin_ftl_vnimm"); f->name == vnimm && !in_pattern_ && !unevaluated()) {
@@ -293,11 +296,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
             fatal(args[0]->loc, "argument value {} is outside the valid range [{}, {}]", v, lo, hi);
         args[0] = int_lit(v, args[0]->ty, args[0]->loc);
     }
-    if (packs_varargs(f) && !unevaluated()) {
-        Vec<Expr*> given = f->runtime || f->body ? Vec<Expr*>{} : args;
-        args = pack_varargs(std::move(args), ps.size(), loc);
-        if (!f->runtime && !f->body && fn_) asm_calls_.push_back({e, fn_, f, std::move(given), ps.size()});
-    }
+    if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {
         note_exc_first();
         usize outer = 0, from = 0;
@@ -317,6 +316,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     }
     if (!cxx() && fn_ && (f->fixed_consts || (f->runtime && takes_immediate(f, args)))) ++fn_->fixed_consts;
     e->set_args(std::move(args));
+    if (maybe_asm) asm_calls_.push_back({e, fn_, f, std::move(given), ps.size()});
     if (f->constexpr_kind == 3 && cxx()) return immediate_call(e);
     return e;
 }

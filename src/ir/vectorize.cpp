@@ -5041,11 +5041,10 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
                 });
             }))
             return false;
+        if (arch_info.arch == Arch::A64 && offset_latch_tests(f)) simplify(f), eliminate_dead_code(f);
     }
     if constexpr (!target_has_x86_vector_ops) {
-        bool changed = arch_info.arch == Arch::A64 && offset_latch_tests(f);
-        if (changed) eliminate_dead_code(f);
-        changed |= FloatVectorizer(f, false, false, false).run();
+        bool changed = FloatVectorizer(f, false, false, false).run();
         if constexpr (arch_info.arch == Arch::A64) changed |= vectorize_loops_neon(f);
         return changed;
     }
