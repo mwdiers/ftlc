@@ -865,14 +865,17 @@ void Parser::write_float_const(u8* at, Type* ty, f64 d) {
     }
 }
 
-bool Parser::const_false(Expr* e) {
-    if (e->kind == ExprKind::LogAnd) return const_false(e->a) || (const_false(e->b) && const_true(e->a));
+bool Parser::const_false(Expr* e, bool guess) {
+    if (e->kind == ExprKind::LogAnd)
+        return const_false(e->a, guess) || (const_false(e->b, guess) && const_true(e->a, guess));
     ConstVal c = const_value(e, ConstVal::Ice);
+    if (c.undecided && !guess) return false;
     return (c.kind == ConstVal::Int && c.i == 0) || (c.kind == ConstVal::Float && c.f == 0);
 }
 
-bool Parser::const_true(Expr* e) {
+bool Parser::const_true(Expr* e, bool guess) {
     ConstVal c = const_value(e, ConstVal::Ice);
+    if (c.undecided && !guess) return false;
     return (c.kind == ConstVal::Int && c.i != 0) || (c.kind == ConstVal::Float && c.f != 0) || c.kind == ConstVal::Sym;
 }
 
