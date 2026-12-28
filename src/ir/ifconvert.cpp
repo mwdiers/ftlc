@@ -275,6 +275,97 @@ bool hoist_common_arm_code(Function& f) {
     return changed;
 }
 
+// if (c) { ...; *p = x; } else { ...; *p = y; }: one store of a phi where the arms meet, if they could then become selects.
+bool merge_arm_stores(Function& f) {
+    bool changed = false;
+    for (Block* a : f.blocks) {
+        Inst* br = a->terminator();
+        if (!br || br->op != Op::CondBr || a->succs[0] == a->succs[1]) continue;
+        Block *t = a->succs[0], *e = a->succs[1];
+        if (t == a || e == a || t->preds.size() != 1 || e->preds.size() != 1 || t->succs.size() != 1
+            || e->succs.size() != 1 || t->succs[0] != e->succs[0])
+            continue;
+        Block* j = t->succs[0];
+        if (j == a || j == t || j == e || j->preds.size() != 2) continue;
+        auto only_store = [](const Block* arm) -> Inst* {
+            Inst* st = nullptr;
+            for (Inst* i : arm->insts) {
+                if (i->op == Op::Br) continue;
+                if (i->op == Op::Store && !st) st = i;
+                else if (!hoistable(i)) return nullptr;
+            }
+            return st;
+        };
+        Inst* x = only_store(t);
+        Inst* y = x ? only_store(e) : nullptr;
+        if (!y || x->ops.size() != 2 || y->ops.size() != 2 || x->ops[0] != y->ops[0] || x->mem != y->mem
+            || x->imm != y->imm)
+            continue;
+        // The arms' values, without what the store ignores or what both arms do last.
+        Inst *vx = x->ops[1], *vy = y->ops[1], *shared = nullptr;
+        Vec<Inst*> gone;
+        auto single = [&](const Inst* v, const Block* arm) {
+            return v->block == arm && uses_in(arm, v) == 1 && uses_in(j, v) == 0;
+        };
+        auto narrowed = [&](Inst*& v, const Block* arm) {
+            while (single(v, arm)
+                   && ((x->mem == Ty::I16 && (v->op == Op::SExt16 || v->op == Op::ZExt16))
+                       || (x->mem == Ty::I8 && (v->op == Op::SExt8 || v->op == Op::ZExt8))))
+                gone.push_back(v), v = v->ops[0];
+        };
+        narrowed(vx, t), narrowed(vy, e);
+        if (vx != vy && vx->op == Op::Trunc && vy->op == Op::Trunc && vx->ty == vy->ty
+            && vx->ops[0]->ty == vy->ops[0]->ty && single(vx, t) && single(vy, e)) {
+            shared = vx;
+            gone.push_back(vx), gone.push_back(vy);
+            vx = vx->ops[0], vy = vy->ops[0];
+        }
+        if (vx->ty != vy->ty || (vx->ty != Ty::I32 && vx->ty != Ty::I64)) continue;
+        const ArmLimits& lim = br->unpredictable ? unpredictable_limits : arm_limits;
+        usize total = 0, selects = vx != vy;
+        bool fits = true;
+        for (const Block* arm : {t, e}) {
+            usize n = 0;
+            for (Inst* i : arm->insts)
+                n += i->op != Op::Br && i->op != Op::Store && i->op != Op::Const && !contains(gone, i);
+            fits &= n <= lim.arm_insts;
+            total += n;
+        }
+        for (const Inst* phi : j->phis()) {
+            selects += phi->ops[0] != phi->ops[1];
+            fits &= phi->ty == Ty::I32 || phi->ty == Ty::I64;
+        }
+        if (!fits || total > lim.total_insts || selects > lim.selects) continue;
+        Inst* v = vx;
+        if (vx != vy) {
+            v = f.new_inst(Op::Phi, vx->ty);
+            for (const Block* p : j->preds) add_operand(v, p == t ? vx : vy);
+            j->insert_at(0, v);
+        }
+        t->erase_at(t->index_of(x));
+        usize at = j->count_leading(Op::Phi);
+        if (shared) {
+            t->erase_at(t->index_of(shared));
+            set_operand(shared, 0, v);
+            j->insert_at(at++, shared);
+            v = shared;
+        }
+        set_operand(x, 1, v);
+        if (x->tbaa != y->tbaa) x->tbaa = 0;
+        x->align_log = min(x->align_log, y->align_log);
+        x->inbounds = x->inbounds && y->inbounds;
+        x->int_addr = x->int_addr || y->int_addr;
+        x->boolean = x->boolean && y->boolean;
+        j->insert_at(at, x);
+        kill(y);
+        for (Inst* i : gone)
+            if (i != shared) kill(i);
+        for (Block* arm : {t, e}) arm->erase_if([](const Inst* i) { return i->dead; });
+        changed = true;
+    }
+    return changed;
+}
+
 }
 
 static bool score_update(const Block* j, const Inst* c, usize k_t, usize k_e) {
@@ -298,6 +389,7 @@ bool blend_condition(const Inst* c, Ty ty) {
 
 bool if_convert(Function& f, bool wide, bool floats, bool extremes) {
     bool changed = !floats && !extremes && hoist_common_arm_code(f), depths = false;
+    if (!floats && !extremes) changed |= merge_arm_stores(f);
     for (usize bi = 0; bi < f.blocks.size(); ++bi) {
         Block* a = f.blocks[bi];
         Inst* br = a->terminator();
