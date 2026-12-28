@@ -220,6 +220,21 @@ static_assert(sizeof(Inst) == 64, "Inst: one cache line");
 [[nodiscard]] inline AsmOp asm_kind(const Inst* i) { return asm_imm_kind(i->imm); }
 [[nodiscard]] inline i64 asm_arg(const Inst* i) { return asm_imm_arg(i->imm); }
 inline constexpr u32 asm_plain_access = 16;
+// The parts of an AsmOp::RegBlob.
+struct AsmRegs {
+    u32 n_in, n_out;
+    const char *in, *out;
+    u64 changed;
+    StringView code;
+};
+[[nodiscard]] inline AsmRegs asm_regs(const Vec<String>& strings, const Inst* i) {
+    const String& s = strings[asm_arg(i) & 0x7FFFFFFF];
+    AsmRegs r{u8(s[0]), u8(s[1]), s.data() + 2, s.data() + 2 + u8(s[0]), 0, {}};
+    usize at = 2 + r.n_in + r.n_out;
+    std::memcpy(&r.changed, s.data() + at, 8);
+    r.code = StringView(s).substr(at + 8);
+    return r;
+}
 [[nodiscard]] inline bool is_asm(const Inst* i, AsmOp k) { return i->op == Op::Syscall && asm_kind(i) == k; }
 
 struct alignas(64) Block {

@@ -58,7 +58,7 @@ enum class AsmOp : u8 {
     AtomicStore,   AtomicXchg,    AtomicXadd,    AtomicCas,     AtomicAnd,     AtomicOr,
     AtomicXor,     ThreadPtr,     ReturnAddr,    X87,           Fenv,          AtomicNand,
     NakedBlob,     Blob,          AtomicCas16,   ConstantP,     AsmImpossible, AsmStmt,
-    Trap,          Isb,           Nop,
+    Trap,          Isb,           Nop,           RegBlob,
 };
 [[nodiscard]] constexpr bool asm_op_is_x86_only(AsmOp k) {
     switch (k) {
@@ -76,6 +76,10 @@ enum class AsmOp : u8 {
 [[nodiscard]] constexpr AsmOp asm_imm_kind(i64 imm) { return static_cast<AsmOp>(imm & 0xFF); }
 [[nodiscard]] constexpr i64 asm_imm_arg(i64 imm) { return imm >> 8; }
 constexpr i64 asm_blob_dual = i64{1} << 30;
+// A RegBlob is arm64 code with its operands in registers. Its argument is the string with the code and, above
+// asm_blob_inputs_shift, the number of inputs. The string starts with the numbers of inputs and outputs, the register of
+// each (v0 is 32) and the 64-bit mask of the registers that the code changes. Output k is the CallHi with imm k.
+constexpr int asm_blob_inputs_shift = 32;
 static_assert(
     int(AsmOp::Rdtsc) == 4 && int(AsmOp::Pause) == 5 && int(AsmOp::Mfence) == 6
     && int(AsmOp::Barrier) == 10 && int(AsmOp::AtomicLoad) == 11

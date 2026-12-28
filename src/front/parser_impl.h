@@ -3149,6 +3149,10 @@ class Parser {
     };
     Stmt* asm_run(Vec<AsmReg>& ops, bool direct, usize nslots, usize goto_slot, String code, bool dual,
                   const Vec<u32>& labels, SrcLoc loc);
+    template <class F>
+    Stmt* asm_gotos(Stmt* s, F&& target, const Vec<u32>& labels, SrcLoc loc);
+    Stmt* asm_run_in_registers(Vec<AsmReg>& ops, int goto_reg, u64 changed, const String& code, const Vec<u32>& labels,
+                               SrcLoc loc);
     Stmt* asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOperand>& ins, const Vec<String>& clobbers,
                        const Vec<u32>& labels, SrcLoc loc);
     Stmt* asm_bit_idiom(const String& t, const Vec<AsmOperand>& outs, const Vec<AsmOperand>& ins,
