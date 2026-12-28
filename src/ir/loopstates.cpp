@@ -406,7 +406,7 @@ struct LoopStates {
         auto edge_operand = [&](Inst* user, Node& n, Inst* o) {
             Inst* v = end_value(n, o);
             if (v == o && in_slot(o) && o->block != n.b) ends.push_back({user, user->ops.size(), o, n.to});
-            user->ops.push_back(v);
+            add_operand(user, v);
         };
         for (usize bi = 0; bi < nb; ++bi) {
             Block* x = f.blocks[bi];
@@ -440,7 +440,7 @@ struct LoopStates {
                     preds.push_back(old[j]);
                     for (usize p = 0; p < phis.size(); ++p) {
                         if (in_slot(ops[p][j])) ends.push_back({phis[p], phis[p]->ops.size(), ops[p][j], old[j]});
-                        phis[p]->ops.push_back(ops[p][j]);
+                        add_operand(phis[p], ops[p][j]);
                     }
                     continue;
                 }
@@ -539,7 +539,7 @@ struct LoopStates {
                         continue;
                     }
                     if (in_slot(ops[j])) ends.push_back({p, p->ops.size(), ops[j], o.preds[j]});
-                    p->ops.push_back(ops[j]);
+                    add_operand(p, ops[j]);
                 }
             }
         }
