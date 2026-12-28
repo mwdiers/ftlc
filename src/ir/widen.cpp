@@ -629,7 +629,7 @@ bool widen_counted_extensions(Function& f) {
     return changed;
 }
 
-bool retire_narrow_counters(Function& f) {
+bool retire_narrow_counters(Function& f, bool late) {
     Vec<Inst*> twins;
     for (Block* h : f.blocks) {
         if (h->preds.size() != 2) continue;
@@ -671,9 +671,11 @@ bool retire_narrow_counters(Function& f) {
         if (!is_back_edge(h, h->preds[back])) continue;
         in.assign(f.blocks.size() + 1, 0);
         loop_body(h, {h->preds[back]}, body, in);
-        // A reader after the loop takes the low half of the wide counter.
+        // A reader after the loop takes the low half of the wide counter. So does, late, a compare in the loop:
+        // arm64 and x86-64 compare the low half of a register for free.
         auto reads_after = [&](const Inst* u, const Inst* v) {
-            if (in[u->block->id] || !contains(u->ops, v)) return false;
+            if (!contains(u->ops, v)) return false;
+            if (in[u->block->id]) return late && is_int_compare(u->op) && u->ops[0] != u->ops[1];
             if (u->op != Op::Phi) return true;
             for (usize j = 0; j < u->ops.size(); ++j)
                 if (u->ops[j] == v && count_if(u->block->preds, [&](const Block* b) { return b == u->block->preds[j]; }) != 1) return false;
@@ -730,8 +732,9 @@ bool retire_narrow_counters(Function& f) {
             changed = true;
         }
         Vec<Inst*> lows;
-        auto low = [&](const Inst* v, Block* at, const Block* after) {
-            Inst* w = v == p ? q : dominates(q1->block, after) ? q1 : step();
+        auto low = [&](const Inst* v, Block* at, const Block* after, Inst* use) {
+            Inst* w = v == p ? q : (use ? reaches(q1, use) : dominates(q1->block, after)) ? q1 : step();
+            if (use) return IRBuilder(f).before(use).make(Op::Trunc, Ty::I32, {w});
             for (Inst* t : lows)
                 if (t->block == at && t->ops[0] == w) return t;
             lows.push_back(IRBuilder(f).after_phis(at).make(Op::Trunc, Ty::I32, {w}));
@@ -756,7 +759,7 @@ bool retire_narrow_counters(Function& f) {
                     added.push_back(mid);
                     at = mid;
                 }
-                set_operand(u, j, low(v, at, after));
+                set_operand(u, j, low(v, at, after, u->op != Op::Phi && in[u->block->id] ? u : nullptr));
             }
         }
         if (!added.empty()) compute_rpo(f), compute_dominators(f);
