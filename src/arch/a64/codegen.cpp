@@ -51,6 +51,8 @@ struct FuncCode {
     A64Asm a;
     Vec<DataFix> data;
     Vec<CallFix> calls;
+    Vec<CallFix> table; // words that hold a function's distance from the table's start
+    u32 table_at = 0;
 };
 
 bool is_fp(Ty t) { return t == Ty::F64 || t == Ty::F32; }
@@ -3051,9 +3053,84 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
     return false;
 }
 
+// Jumps to the function that a pointer stands for, with the arguments as they came: through a table indexed by the
+// pointer's number or, if that would be large and mostly empty, by a hash of it that has no collisions.
+bool emit_dispatcher(const Function* f, FuncCode& out) {
+    const Vec<Function*>& all = f->fnptr_table;
+    if (all.empty()) return false;
+    u32 n[3] = {};
+    i32 id = -1;
+    for (i32 k = 0; k <= f->dispatch_arg; ++k) id = next_arg(is_fp(f->params[k]), n);
+    Vec<u32> ids;
+    for (u32 k = 1; k < all.size(); ++k)
+        if (all[k] != all[0]) ids.push_back(k);
+    if (id < 0 || ids.empty()) return false;
+    A64Asm& a = out.a;
+    u32 lo = ids[0], span = ids.back() - lo + 1, bits = 0, factor = 0;
+    if (span > 256) {
+        Vec<u32> seen;
+        for (bits = u32(std::bit_width(ids.size() - 1)); !factor && (usize{16} << bits) < usize{4} * span; ++bits) {
+            seen.assign(usize{1} << bits, 0);
+            u32 x = 0x9E3779B1u;
+            for (u32 t = 1; t <= 256 && !factor; ++t, x = x * 0x2C9277B5u + 0xAC564B05u) {
+                factor = x | 1;
+                for (u32 k : ids)
+                    if (exchange(seen[(k * factor) >> (32 - bits)], t) == t) {
+                        factor = 0;
+                        break;
+                    }
+            }
+        }
+        if (factor) --bits;
+    }
+    usize to_table, to_other;
+    if (factor) {
+        a.mov_imm(0, S1, factor);
+        a.ins(mul(0, S2, u32(id), S1));
+        a.ins(lsr_imm(0, S2, S2, 32 - bits));
+        to_table = a.pos();
+        a.ins(adr(S1, 0));
+        a.ins(add_reg(1, S2, S1, S2, 0, 3));
+        a.ins(0x69400000u | S2 << 10 | S2 << 5 | S0); // ldpsw x15, x17, [x17]
+        a.ins(cmp_reg(1, S0, u32(id)));
+        to_other = a.pos();
+        a.ins(b_cond(NE, 0));
+    } else {
+        u32 at = u32(id);
+        if (lo < 4096) a.ins(sub_imm(1, S2, at, lo)), at = S2;
+        else a.mov_imm(1, S2, lo), a.ins(sub_reg(1, S2, at, S2)), at = S2;
+        if (span < 4096) a.ins(cmp_imm(1, at, span));
+        else a.mov_imm(1, S1, span), a.ins(cmp_reg(1, at, S1));
+        to_other = a.pos();
+        a.ins(b_cond(HS, 0));
+        to_table = a.pos();
+        a.ins(adr(S1, 0));
+        a.ins(ldst_reg(2, 2, false, S2, S1, at, true));
+    }
+    a.ins(add_reg(1, S1, S1, S2));
+    a.ins(br(S1));
+    a.set(to_other, b_cond(factor ? NE : HS, i64(a.pos()) - i64(to_other)));
+    out.calls.push_back({u32(a.pos()), all[0]});
+    a.ins(b(0));
+    out.table_at = u32(a.pos());
+    a.set(to_table, adr(S1, i64(a.pos()) - i64(to_table)));
+    if (factor) {
+        Vec<u32> slots(usize{1} << bits, 0);
+        for (u32 k : ids) slots[(k * factor) >> (32 - bits)] = k;
+        for (u32 k : slots) {
+            a.ins(k ? k : ~0u);
+            out.table.push_back({u32(a.pos()), all[k]});
+            a.ins(0);
+        }
+    } else {
+        for (u32 k = 0; k < span; ++k) out.table.push_back({u32(a.pos()), all[lo + k]}), a.ins(0);
+    }
+    return true;
+}
+
 void generate(Function* f, const Module& m, FuncCode& out, bool optimized) {
     codegen_fn = f->name.c_str();
-    if (emit_handwritten(f, m, out)) return;
+    if (emit_handwritten(f, m, out) || emit_dispatcher(f, out)) return;
     if (f->naked_asm)
         for (const Inst* i : insts_of(*f))
             if (is_asm(i, AsmOp::NakedBlob)) {
@@ -3169,6 +3246,22 @@ void Executable::write(const char* path) {
             link.relocs.push_back({u32(base + c.at), c.kind, false, -1, c.addend, c.target});
     };
     add(0, s_->entry.data, s_->entry.calls, nullptr);
+    // An arm of a dispatcher that only jumps on is not needed: whoever wants it gets the function behind it.
+    auto behind = [](const Function* f) -> Function* {
+        const auto* fc = static_cast<const FuncCode*>(f->code);
+        if (!f->fnptr_thunk || !fc || fc->a.code.size() != 4 || fc->calls.size() != 1 || fc->calls[0].target == f) return nullptr;
+        const auto* to = static_cast<const FuncCode*>(fc->calls[0].target->code);
+        return to && !to->a.code.empty() ? fc->calls[0].target : nullptr;
+    };
+    Vec<Pair<Function*, Function*>> skipped;
+    for (Function* f : m.funcs)
+        if (Function* g = behind(f); g && !behind(g)) skipped.push_back({f, g});
+    for (auto& [f, g] : skipped) static_cast<FuncCode*>(f->code)->a.code.clear();
+    struct Table {
+        usize at;
+        Vec<CallFix> entries;
+    };
+    Vec<Table> tables;
     for (usize k = 0; k < m.funcs.size(); ++k) {
         Unique<FuncCode> owned(static_cast<FuncCode*>(m.funcs[k]->code));
         m.funcs[k]->code = nullptr;
@@ -3184,7 +3277,18 @@ void Executable::write(const char* path) {
         m.funcs[k]->text_pos = i64(base);
         text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
         add(base, fc.data, fc.calls, m.funcs[k]);
+        if (!fc.table.empty()) {
+            for (CallFix& c : fc.table) c.at += u32(base);
+            tables.push_back({base + fc.table_at, std::move(fc.table)});
+        }
     }
+    for (auto& [f, g] : skipped) f->text_pos = g->text_pos;
+    for (const Table& t : tables)
+        for (const CallFix& c : t.entries) {
+            i64 off = c.target->text_pos - i64(t.at);
+            if (c.target->text_pos < 0 || off != i32(off)) fatal("internal: a64: no address for '{}'", c.target->name);
+            for (int j = 0; j < 4; ++j) text[c.at + usize(j)] = u8(u32(off) >> (8 * j));
+        }
     link.code = text.data(), link.code_size = text.size();
     write_executable(path, link, m);
 }
