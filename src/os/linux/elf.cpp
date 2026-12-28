@@ -134,10 +134,12 @@ struct SymbolData {
 #include "os/windows/pe.h"
 #endif
 
+usize text_start(u32 code_align) {
+    return code_align > 16 && !target_os_windows ? (elf_headers_size + code_align - 1) & ~usize(code_align - 1) : text_offset;
+}
+
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
-    usize text_off = img.code_align > 16 && !target_os_windows
-        ? (elf_headers_size + img.code_align - 1) & ~usize(img.code_align - 1)
-        : text_offset;
+    usize text_off = text_start(img.code_align);
     usize text_end = text_off + img.code_size;
     auto next_segment = [](u64 prev_end, usize off) {
         return ((prev_end + page - 1) & ~u64(page - 1)) + (target_os_windows ? 0 : off & (page - 1));

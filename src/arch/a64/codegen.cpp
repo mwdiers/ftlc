@@ -3293,6 +3293,25 @@ Executable::CodeFacts Executable::code_facts(const IR::Function& f) {
     return {u32(static_cast<const FuncCode*>(f.code)->a.code.size()), 0, 0};
 }
 
+// On Apple's cores a round of a loop takes at least two cycles if it crosses a 4 KB boundary, enough for 16 simple instructions.
+// This counts the short loops that would cross one with the code at this address.
+static u32 split_loops(const Vec<u8>& code, u64 addr) {
+    constexpr u64 page = 4096, short_loop = 128;
+    u32 n = 0;
+    for (u64 edge = (addr / page + 1) * page; edge < addr + code.size(); edge += page)
+        for (u64 at = edge; at < edge + short_loop && at + 4 <= addr + code.size(); at += 4) {
+            u32 w;
+            std::memcpy(&w, code.data() + (at - addr), 4);
+            i32 words = 0;
+            if (w >> 26 == 0x05) words = i32(w << 6) >> 6;
+            else if ((w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000) words = i32(w << 8) >> 13;
+            else if ((w & 0x7e000000) == 0x36000000) words = i32(w << 13) >> 18;
+            u64 to = at + u64(i64{words} * 4);
+            if (words < 0 && to >= addr && to < edge && at + 4 - to <= short_loop) ++n;
+        }
+    return n;
+}
+
 void Executable::write(const char* path) {
     IR::Module& m = *m_;
     LinkImage link;
@@ -3326,18 +3345,23 @@ void Executable::write(const char* path) {
         Vec<CallFix> entries;
     };
     Vec<Table> tables;
+    for (const Function* f : m.funcs)
+        if (const auto* fc = static_cast<const FuncCode*>(f->code); fc && !fc->a.code.empty()) link.code_align = max(link.code_align, f->align);
+    usize start = text_start(link.code_align);
     for (usize k = 0; k < m.funcs.size(); ++k) {
         Unique<FuncCode> owned(static_cast<FuncCode*>(m.funcs[k]->code));
         m.funcs[k]->code = nullptr;
         FuncCode& fc = *owned;
         if (fc.a.code.empty()) continue;
         u32 al = max<u32>(16, m.funcs[k]->align);
-        link.code_align = max(link.code_align, al);
-        while (text.size() % al) {
+        usize base = (text.size() + al - 1) & ~usize(al - 1);
+        if (u32 least = opts_.optimize ? split_loops(fc.a.code, start + base) : 0)
+            for (usize to = base + al; least && to <= base + 256; to += al)
+                if (u32 n = split_loops(fc.a.code, start + to); n < least) least = n, base = to;
+        while (text.size() < base) {
             u32 w = nop();
             for (int j = 0; j < 4; ++j) text.push_back(u8(w >> (8 * j)));
         }
-        usize base = text.size();
         m.funcs[k]->text_pos = i64(base);
         text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
         add(base, fc.data, fc.calls, m.funcs[k]);
