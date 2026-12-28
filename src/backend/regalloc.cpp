@@ -187,6 +187,7 @@ class LinearScan {
             }
         }
         recolor_copies();
+        recolor_pairs();
         join_spilled_copies();
         if (cfg_.from_def) *cfg_.from_def = from_def_;
         return assign_slots();
@@ -1220,6 +1221,82 @@ class LinearScan {
                 loc_[x] = best;
                 if (wanted >> cur & 1) erase_if(occ[cur], [&](const auto& y) { return y.second == x; });
                 occupy(occ, best, x);
+            }
+        }
+    }
+
+    // One value is copied to another and neither can have the other's register, but both can have a third one.
+    void recolor_pairs() {
+        struct Copied {
+            f32 w;
+            i32 a, b;
+        };
+        auto movable = [&](i32 v) {
+            const LiveInterval& iv = ivs_[v];
+            return reg_[v] >= 0 && !has_child_[v] && iv.parent < 0 && !iv.saved && iv.fixed_hint != reg_[v] && !covers_clobber(v);
+        };
+        auto weight = [&](i32 v, usize k) {
+            const LiveInterval& iv = ivs_[v];
+            if (!cfg_.edge_freq || iv.copy_edge.size() != iv.copies.size()) return iv.copies[k].second;
+            return cfg_.edge_freq(cfg_.edge_ctx, iv.copy_edge[k].first, iv.copy_edge[k].second);
+        };
+        Vec<Copied> pairs;
+        for (i32 v = 0; v < i32(base_n_); ++v) {
+            const LiveInterval& iv = ivs_[v];
+            if (reg_[v] < 0 || iv.copies.empty()) continue;
+            for (usize k = 0; k < iv.copies.size(); ++k) {
+                i32 h = iv.copies[k].first;
+                if (h <= v || reg_[h] < 0 || reg_[h] == reg_[v] || !movable(v) || !movable(h) || overlap(iv.ranges, ivs_[h].ranges))
+                    continue;
+                if (pairs.empty() || pairs.back().a != v || pairs.back().b != h) pairs.push_back({0, v, h});
+                pairs.back().w += weight(v, k);
+            }
+        }
+        if (pairs.empty()) return;
+        // A result in the register of its operand would need a copy of its own after a move.
+        Vec<u8> tied(ivs_.size(), 0);
+        for (usize x = 0; x < ivs_.size(); ++x)
+            for (i32 h : ivs_[x].hints)
+                if (h >= 0 && reg_[x] >= 0 && reg_[h] == reg_[x]
+                    && std::none_of(ivs_[x].copies.begin(), ivs_[x].copies.end(), [&](const auto& c) { return c.first == h; }))
+                    tied[x] = tied[h] = 1;
+        erase_if(pairs, [&](const Copied& c) { return tied[c.a] || tied[c.b]; });
+        if (pairs.empty()) return;
+        stable_sort(pairs, [](const Copied& x, const Copied& y) { return x.w > y.w; });
+        RegMask usable = 0;
+        for (usize v = 0; v < ivs_.size(); ++v)
+            if (reg_[v] >= 0) usable |= RegMask{1} << reg_[v];
+        if (cfg_.clobbers && !cfg_.clobbers->empty()) usable = ~RegMask{0};
+        usable &= cfg_.clobber_mask;
+        RegMask held = usable;
+        for (const Copied& c : pairs) held |= RegMask{1} << reg_[c.a] | RegMask{1} << reg_[c.b];
+        Occupancy occ = occupancy(held);
+        for (const Copied& c : pairs) {
+            if (reg_[c.a] == reg_[c.b]) continue;
+            auto copies_left = [&](i32 r) {
+                f32 left = 0;
+                for (i32 v : {c.a, c.b})
+                    for (usize k = 0; k < ivs_[v].copies.size(); ++k) {
+                        i32 h = ivs_[v].copies[k].first;
+                        bool inner = h == c.a || h == c.b;
+                        if (r < 0 ? reg_[v] != reg_[h] : !inner && reg_[h] != r) left += weight(v, k) * (inner ? 0.5f : 1.0f);
+                    }
+                return left;
+            };
+            RegMask ok = usable & ivs_[c.a].allowed & ivs_[c.b].allowed & ~(fixed_mask(c.a) | fixed_mask(c.b));
+            ok &= ~(RegMask{1} << reg_[c.a] | RegMask{1} << reg_[c.b]);
+            i32 best = -1;
+            f32 least = copies_left(-1);
+            for (; ok; ok &= ok - 1) {
+                i32 r = __builtin_ctzll(ok);
+                if (!reg_free(occ, r, c.a) || !reg_free(occ, r, c.b)) continue;
+                if (f32 left = copies_left(r); left < least) best = r, least = left;
+            }
+            if (best < 0) continue;
+            for (i32 v : {c.a, c.b}) {
+                erase_if(occ[reg_[v]], [&](const auto& y) { return y.second == v; });
+                reg_[v] = loc_[v] = best;
+                occupy(occ, best, v);
             }
         }
     }
