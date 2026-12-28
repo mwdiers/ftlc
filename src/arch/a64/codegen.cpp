@@ -2159,9 +2159,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
         a_.ins(movz(1, scratch, 0));
         return scratch;
     }
+    // A vector without a location is a constant, or was never set on this path.
+    void made_vector(const Inst* v, u32 r) {
+        u32 insn = movi_vconst_insn(v);
+        a_.ins(insn ? insn | r : vmovi_zero(r));
+    }
     u32 F(const Inst* v, u32 scratch) {
         if (skip_[v->id] == Fold::Remat && is_vec_ty(v->ty)) {
-            a_.ins(movi_vconst_insn(v) | scratch);
+            made_vector(v, scratch);
             return scratch;
         }
         if (skip_[v->id] == Fold::Low) v = v->ops[0];
@@ -2196,7 +2201,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (is_vec_ty(val->ty)) {
             if (src == no_loc) {
                 u32 r = dst >= V ? u32(dst - V) : FS2;
-                a_.ins(movi_vconst_insn(val) | r);
+                made_vector(val, r);
                 if (dst < V) mem_access(4, 0, true, r, SP, slot_off(dst));
                 return;
             }
