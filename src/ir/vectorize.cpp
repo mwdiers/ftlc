@@ -5053,7 +5053,12 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
             }))
             return false;
     }
-    if constexpr (!target_has_x86_vector_ops) return FloatVectorizer(f, false, false, false).run();
+    if constexpr (!target_has_x86_vector_ops) {
+        bool changed = arch_info.arch == Arch::A64 && offset_latch_tests(f);
+        if (changed) eliminate_dead_code(f);
+        changed |= FloatVectorizer(f, false, false, false).run();
+        return changed;
+    }
     i32 id0 = f.next_id;
     Vec<Narrowed> narrowed;
     narrow_truncated_arith(f, narrowed);
