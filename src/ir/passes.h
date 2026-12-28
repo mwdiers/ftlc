@@ -83,7 +83,7 @@ bool split_reloaded_copies(Function& f);
 bool combine_byte_loads(Function& f);
 bool combine_byte_stores(Function& f);
 bool widen_sign_extensions(Function& f);
-bool retire_narrow_counters(Function& f);
+bool retire_narrow_counters(Function& f, bool late = false);
 bool widen_counted_extensions(Function& f);
 [[nodiscard]] constexpr bool target_vector_op(Op op, Ty vt, Ty lane) {
     if constexpr (target_has_x86_vector_ops) return true;

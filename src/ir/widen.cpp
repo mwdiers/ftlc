@@ -687,7 +687,7 @@ bool widen_counted_extensions(Function& f) {
     return changed;
 }
 
-bool retire_narrow_counters(Function& f) {
+bool retire_narrow_counters(Function& f, bool late) {
     Vec<Inst*> twins;
     for (Block* h : f.blocks) {
         if (h->preds.size() != 2) continue;
@@ -695,10 +695,11 @@ bool retire_narrow_counters(Function& f) {
             if (p->ty != Ty::I32) continue;
             for (usize back = 0; back < 2; ++back) {
                 Inst *s = p->ops[1 - back], *p1 = p->ops[back];
-                if (!s->is_const() || p1->op != Op::Add || !p1->nsw || p1->ops[0] != p || !p1->ops[1]->is_const()) continue;
+                if (p1->op != Op::Add || !p1->nsw || p1->ops[0] != p || !p1->ops[1]->is_const()) continue;
                 for (Inst* q : h->phis()) {
                     Inst *t = q->ops[1 - back], *q1 = q->ops[back];
-                    if (q->ty == Ty::I64 && t->is_const() && t->imm == s->imm && q1->op == Op::Add && q1->ops[0] == q
+                    bool same = s->is_const() ? t->is_const() && t->imm == s->imm : t->op == Op::SExt && t->ops[0] == s;
+                    if (q->ty == Ty::I64 && same && q1->op == Op::Add && q1->ops[0] == q
                         && q1->ops[1]->is_const() && q1->ops[1]->imm == p1->ops[1]->imm) {
                         twins.push_back(p), twins.push_back(q);
                         break;
@@ -714,6 +715,8 @@ bool retire_narrow_counters(Function& f) {
     compute_rpo(f);
     compute_dominators(f);
     bool changed = false;
+    Vec<Block*> body;
+    Vec<u8> in;
     for (usize k = 0; k < twins.size(); k += 2) {
         Inst *p = twins[k], *q = twins[k + 1];
         Block* h = p->block;
@@ -723,7 +726,20 @@ bool retire_narrow_counters(Function& f) {
             return x->is_const() || x->op == Op::Arg || (x->block && x->block != h && dominates(x->block, h));
         };
         auto signed_cmp = [](Op op) { return op == Op::Slt || op == Op::Sle || op == Op::Sgt || op == Op::Sge; };
-        Vec<Inst*> cmps;
+        if (!is_back_edge(h, h->preds[back])) continue;
+        in.assign(f.blocks.size() + 1, 0);
+        loop_body(h, {h->preds[back]}, body, in);
+        // A reader after the loop takes the low half of the wide counter. So does, late, a compare in the loop:
+        // arm64 and x86-64 compare the low half of a register for free.
+        auto reads_after = [&](const Inst* u, const Inst* v) {
+            if (!contains(u->ops, v)) return false;
+            if (in[u->block->id]) return late && is_int_compare(u->op) && u->ops[0] != u->ops[1];
+            if (u->op != Op::Phi) return true;
+            for (usize j = 0; j < u->ops.size(); ++j)
+                if (u->ops[j] == v && count_if(u->block->preds, [&](const Block* b) { return b == u->block->preds[j]; }) != 1) return false;
+            return true;
+        };
+        Vec<Inst*> cmps, readers;
         bool ok = true;
         for (Inst* v : {p, p1})
             for (Inst* u : uses.of(v)) {
@@ -731,10 +747,12 @@ bool retire_narrow_counters(Function& f) {
                 if (signed_cmp(u->op) && u->ops[0]->ty == Ty::I32 && before(u->ops[u->ops[0] == v ? 1 : 0])
                     && u->ops[0] != u->ops[1])
                     cmps.push_back(u);
-                else
+                else if (!reads_after(u, v))
                     ok = false;
+                else if (!contains(readers, u))
+                    readers.push_back(u);
             }
-        if (!ok || cmps.empty()) continue;
+        if (!ok || (cmps.empty() && readers.empty())) continue;
         Inst* q2 = nullptr;
         auto reaches = [](const Inst* d, const Inst* u) {
             if (d->block != u->block) return dominates(d->block, u->block);
@@ -743,6 +761,10 @@ bool retire_narrow_counters(Function& f) {
                 if (x == u) return false;
             }
             return false;
+        };
+        auto step = [&] {
+            if (!q2) q2 = IRBuilder(f).before(p1).make(Op::Add, Ty::I64, {q, IRBuilder(f).entry_const(Ty::I64, q1->ops[1]->imm)});
+            return q2;
         };
         for (Inst* c : cmps) {
             usize side = c->ops[0] == p || c->ops[0] == p1 ? 0 : 1;
@@ -762,15 +784,43 @@ bool retire_narrow_counters(Function& f) {
                 }
                 wx = IRBuilder(f).at_index(xb, at).make(Op::SExt, Ty::I64, {x});
             }
-            if (c->ops[side] == p1 && !reaches(q1, c)) {
-                if (!q2) q2 = IRBuilder(f).before(p1).make(Op::Add, Ty::I64, {q, IRBuilder(f).entry_const(Ty::I64, q1->ops[1]->imm)});
-                set_operand(c, side, q2);
-            } else {
-                set_operand(c, side, c->ops[side] == p ? q : q1);
-            }
+            if (c->ops[side] == p1 && !reaches(q1, c)) set_operand(c, side, step());
+            else set_operand(c, side, c->ops[side] == p ? q : q1);
             set_operand(c, 1 - side, wx);
             changed = true;
         }
+        Vec<Inst*> lows;
+        auto low = [&](const Inst* v, Block* at, const Block* after, Inst* use) {
+            Inst* w = v == p ? q : (use ? reaches(q1, use) : dominates(q1->block, after)) ? q1 : step();
+            if (use) return IRBuilder(f).before(use).make(Op::Trunc, Ty::I32, {w});
+            for (Inst* t : lows)
+                if (t->block == at && t->ops[0] == w) return t;
+            lows.push_back(IRBuilder(f).after_phis(at).make(Op::Trunc, Ty::I32, {w}));
+            return lows.back();
+        };
+        Vec<Block*> added;
+        for (Inst* u : readers) {
+            changed = true;
+            for (usize j = 0; j < u->ops.size(); ++j) {
+                const Inst* v = u->ops[j];
+                if (v != p && v != p1) continue;
+                Block* at = u->op == Op::Phi ? u->block->preds[j] : u->block;
+                const Block* after = at;
+                if (contains(added, at)) {
+                    after = at->preds[0];
+                } else if (u->op == Op::Phi && in[at->id]) {
+                    usize to = 0;
+                    while (at->succs[to] != u->block) ++to;
+                    Block* mid = split_edge(f, at, to);
+                    f.blocks.pop_back();
+                    f.blocks.insert(find(f.blocks, at) + 1, mid);
+                    added.push_back(mid);
+                    at = mid;
+                }
+                set_operand(u, j, low(v, at, after, u->op != Op::Phi && in[u->block->id] ? u : nullptr));
+            }
+        }
+        if (!added.empty()) compute_rpo(f), compute_dominators(f);
     }
     return changed;
 }
