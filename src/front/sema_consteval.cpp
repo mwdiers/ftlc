@@ -81,6 +81,7 @@ struct ConstEval {
     bool raw_read = false;
     bool addr_ints = false;
     bool no_reads = false;
+    bool undecided = false;
     bool identity = false;
     u32 hit_gen = ++p->ce_hit_gen_;
     usize top = 0;
@@ -1143,7 +1144,7 @@ struct ConstEval {
             }
             case ExprKind::Syscall:
                 if (asm_kind(e) == AsmOp::X87 && e->args().size() == 4) return x87(e);
-                if (asm_imm_kind(e->ival) == AsmOp::ConstantP) return 0;
+                if (asm_imm_kind(e->ival) == AsmOp::ConstantP) return undecided = true, 0;
                 if (asm_imm_kind(e->ival) == AsmOp::AsmStmt) {
                     if (trace) stop(e->loc, "inline assembly is not a constant expression");
                     return hard_fail(), 0;
@@ -2211,6 +2212,7 @@ Parser::ConstVal Parser::const_value(Expr* e, ConstVal::Mode mode) {
     ce_no_ptr_int_ = sv;
     ev.no_leak(e->loc);
     ConstVal r;
+    r.undecided = ev.undecided;
     Type* t = lvalue ? nullptr : e->ty;
     if (!ev.ok || (t && (t->is_aggregate() || is_sf(t)))) return r;
     if (t && t->is_float()) return r.kind = ConstVal::Float, r.f = ConstEval::dbl(v), r;

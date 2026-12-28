@@ -230,6 +230,7 @@ Stmt* Parser::not_constant(Stmt* s, SrcLoc loc) {
 }
 
 Stmt* Parser::asm_impossible_stmt(SrcLoc loc) {
+    if (fn_) ++fn_->fixed_consts;
     Expr* e = mk(ExprKind::Syscall, long_type, loc);
     u64 at = u64(loc.line) << 24 | min<u32>(loc.col, 0xffffff);
     e->ival = asm_imm(AsmOp::AsmImpossible, i64(at));
@@ -3635,7 +3636,9 @@ Stmt* Parser::statement_inner() {
             usize b0 = pos_;
             int known = bounds_cond(s->expr);
             bounds_quiet_ += known == 0;
+            u32 consts_before = fn_ ? fn_->fixed_consts : 0;
             s->body = s->init ? cond_body() : scoped_statement();
+            u32 consts_in_body = fn_ ? fn_->fixed_consts - consts_before : 0;
             bounds_quiet_ -= known == 0;
             usize b1 = pos_;
             ld_gate_ -= ld_gate;
@@ -3653,8 +3656,11 @@ Stmt* Parser::statement_inner() {
                     warn_dup_branches(b0, b1, e0, pos_, false);
             }
             if (w_dup_cond_ && !elif) dup_chain_.resize(dup_base_), dup_base_ = dup_saved;
-            if ((!cxx() || (fn_ && fn_->c_runtime)) && !s->init && const_false(s->expr) && !has_label(s->body))
+            if ((!cxx() || (fn_ && fn_->c_runtime)) && !s->init && const_false(s->expr, consts_in_body != 0)
+                && !has_label(s->body)) {
+                if (fn_) fn_->fixed_consts -= consts_in_body;
                 return s->els ? s->els : mk_stmt(StmtKind::Empty, loc);
+            }
             return finish(s);
         }
         case Tok::KwWhile: {

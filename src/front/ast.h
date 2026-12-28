@@ -633,6 +633,7 @@ struct Func {
     i32 id = -1;
     i32 vslot = -1;
     u32 drop_mask = 0;
+    u32 fixed_consts = 0;  // the places in its body that need a constant already while parsing, and do not have one
     u32 seq = 0;
     u8 hidden = 0;
     u8 fp_id = 0;

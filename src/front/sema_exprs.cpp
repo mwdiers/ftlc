@@ -232,6 +232,15 @@ bool Parser::c_const_result(const Func* f) {
     return contains(syms, f->name);
 }
 
+// Whether f is an x86 vector builtin with an immediate argument that is not a constant.
+bool Parser::takes_immediate(const Func* f, const Vec<Expr*>& args) {
+    if (!target_has_x86_vector_ops || !interner().name(f->name).starts_with("__builtin_ftl_v")) return false;
+    i64 v;
+    for (usize k = 0; k < args.size() && k < 2; ++k)
+        if (args[k]->ty->is_integer() && args[k]->kind != ExprKind::Int && !constant_int(args[k], &v)) return true;
+    return false;
+}
+
 Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     use(f);
     Expr* e = mk(ExprKind::Call, f->ty->base, loc);
@@ -293,6 +302,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
         }
         exc_calls_.push_back({e, fn_, temps_.size(), nullptr, outer, slot});
     }
+    if (!cxx() && fn_ && (f->fixed_consts || (f->runtime && takes_immediate(f, args)))) ++fn_->fixed_consts;
     e->set_args(std::move(args));
     if (f->constexpr_kind == 3 && cxx()) return immediate_call(e);
     return e;

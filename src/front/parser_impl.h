@@ -4048,6 +4048,7 @@ class Parser {
     Expr* overflow_i128(int op, Expr* x, Expr* y, Type* rt, Expr* r, SrcLoc loc);
     Expr* overflow_bigint(int op, Expr* x, Expr* y, Type* rt, Expr* r, SrcLoc loc);
     Expr* comma(Expr* a, Expr* b);
+    bool takes_immediate(const Func* f, const Vec<Expr*>& args);
     Expr* call(Func* f, Vec<Expr*> args, SrcLoc loc);
     Expr* immediate_construct(Type* cls, Expr* obj, Expr* c, const Vec<Expr*>& args, SrcLoc loc);
     Expr* immediate_call(Expr* e);
@@ -5155,13 +5156,16 @@ class Parser {
         f64 f = 0;
         Var* var = nullptr;
         i64 str = -1;
+        bool undecided = false;  // took a __builtin_constant_p for 0 that inlining may still turn into 1
         enum Mode : u8 { Value, Address, Ice };
     };
     void write_const(Var* g, Type* ty, Expr* e, u32 off);
     bool write_scalar(Var* g, Type* ty, Expr* e, u32 off);
     void write_float_const(u8* at, Type* ty, f64 d);
-    bool const_false(Expr* e);
-    bool const_true(Expr* e);
+    // With guess, a __builtin_constant_p that is still undecided counts as 0. An if needs that if its body cannot be
+    // compiled without the constant.
+    bool const_false(Expr* e, bool guess);
+    bool const_true(Expr* e, bool guess);
     static bool has_label(const Stmt* s);
 
     bool is_type_start(usize k) const;
