@@ -478,6 +478,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         fold_load_extensions(f, exts, low_halves);
         if (exts) fold_extensions(f);
         if (low_halves) narrow_low_half_arith(f);
+        if (compare_before_extending(f)) eliminate_dead_code(f);
         bool sx = has_sign_extended(f);
         GATED(sx, zero_extend_unread_signs(f));
         bool zx = any_inst(f, [](const Inst* i) { return i->op == Op::ZExt8 || i->op == Op::ZExt16; });
