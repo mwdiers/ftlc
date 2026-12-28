@@ -90,7 +90,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             }
     }
     for (Block* b : f.blocks) {
-        if (!target_has_x86_vector_ops || !any_v128) break;
+        if (!target_has_vec128_int || !any_v128) break;
         const Vec<Inst*>& v = b->insts;
         for (usize k = 0; k < v.size(); ++k) {
             auto zero_at = [&](const Inst* st, i64& off) -> Inst* {
@@ -271,7 +271,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             Vec<Inst*> seq;
             Vec<Pair<i64, Inst*>> vals;
             auto sb = IRBuilder(f).collect(b, seq);
-            bool vec = target_has_x86_vector_ops && m->align() >= 16 && m->imm % m->align() == 0;
+            bool vec = target_has_vec128_int && m->align() >= 16 && m->imm % m->align() == 0;
             Ty vt = m->align() == 64 ? Ty::V512 : m->align() == 32 ? Ty::V256 : Ty::V128;
             bool fl = !vec && m->imm % 4 == 0 && m->imm <= 16
                 && ((dst->op == Op::Alloca && floats[dst->id] == OnlyFloatAccess)
@@ -1819,7 +1819,7 @@ struct ReloadTree {
             const Inst* a = x->block == b ? x->ops[j] : x;
             return same_value(a, y) || (need && same_value(reload_peel(a, need), reload_peel(y, need)));
         }
-        if (depth > 3) return false;
+        if (depth > 3 || !reload_arith(x->op)) return false;
         if (need) y = reload_peel(y, need);
         int wide = reload_ext_width(x->op);
         if (wide && need && wide >= need) return alike(x->ops[0], y, need, depth + 1);
@@ -2048,7 +2048,7 @@ bool forward_stores_through_joins(Function& f) {
                 if (!apart) continue;
             }
             if (op == Op::Load && l->ty == Ty::V128) {
-                if (header && target_has_x86_vector_ops && l->mem == Ty::V128 && l->ops[0]->block != b)
+                if (header && target_has_vec128_int && l->mem == Ty::V128 && l->ops[0]->block != b)
                     changed |= join_fwd_forward_packet(f, tails, vals, b, k);
             } else if (op == Op::Load && k < 8) {
                 if (((l->ty == l->mem && (l->ty == Ty::I32 || l->ty == Ty::I64 || l->ty == Ty::F64 || l->ty == Ty::F32))
@@ -2070,11 +2070,11 @@ static constexpr i64 lane_blend(bool ymm) {
 }
 
 bool vector_lane_accesses(const Module& m, Function& f) {
-    if constexpr (!target_has_x86_vector_ops) return false;
+    if constexpr (!target_has_vec128_int) return false;
     if (!m.gnu_vectors || f.is_runtime) return false;
     u64 isa = f.low_isa ? f.low_isa : isa_of(m.isa, f);
     auto cand = [](const Inst* i) { return i->op == Op::Alloca && (i->imm == 16 || i->imm == 32 || i->imm == 64); };
-    if (!(isa & Sse41) || !any_of(f.blocks[0]->insts, cand)) return false;
+    if (!(target_has_neon || (isa & Sse41)) || !any_of(f.blocks[0]->insts, cand)) return false;
     bool vec = false;
     for (const Inst* i : insts_of(f)) {
         if (i->op == Op::Syscall) return false;
