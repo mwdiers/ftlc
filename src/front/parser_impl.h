@@ -3304,11 +3304,18 @@ class Parser {
     Vec<FpCand> fp_cands_;
     usize fp_cands_epoch_ = 0;
     UnorderedMap<Func*, i64> func_ids_;
-    Vec<Func*> func_by_id_;
+    Vec<Func*> numbered_funcs_; // in the order in which they got their numbers
+    Vec<Func*> func_at_id_; // by number, null where one is free
+    struct IdBits {
+        Vec<i64> ids;
+        Vec<bool> used; // the low bits of the ids
+    };
+    UnorderedMap<String, IdBits> id_bits_;
+    Vec<i64> free_ids_;
     static constexpr i64 first_func_id = 16;
     Func* func_of_id(i64 id) const {
         u64 k = u64(id - first_func_id);
-        return k < func_by_id_.size() ? func_by_id_[k] : nullptr;
+        return k < func_at_id_.size() ? func_at_id_[k] : nullptr;
     }
     usize fid_unit_start_ = 0;
     UnorderedMap<String, Vec<Func*>> addr_taken_;
@@ -3353,6 +3360,7 @@ class Parser {
     String sig_key(Type* fty);
     String wrap_key(Type* fty);
     i64 func_id(Func* f, Type* sig);
+    i64 new_func_id(const String& key);
     Expr* func_address(Func* f, SrcLoc loc);
     Func* nttp_default_func(Expr* e);
     Expr* nttp_default_overload(Expr* e, TemplateDef* td, const Vec<TArg>& given, usize i);

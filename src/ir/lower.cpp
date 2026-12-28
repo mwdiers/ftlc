@@ -1069,6 +1069,17 @@ class Lowerer {
             for (auto [id, t] : src->fp_table) top = max(top, id);
             f->fnptr_table.assign(usize(top) + 1, func_of(src->fp_table[0].second));
             for (auto [id, t] : src->fp_table) f->fnptr_table[id] = func_of(t);
+            Vec<bool> seen;
+            for (u8 bits = 4; !f->fnptr_bits && (usize{1} << bits) <= max(usize{16}, 4 * src->fp_table.size()); ++bits) {
+                seen.assign(usize{1} << bits, false);
+                bool apart = true;
+                for (auto [id, t] : src->fp_table) {
+                    usize at = usize(id) & (seen.size() - 1);
+                    apart &= id == 0 || (at && !seen[at]);
+                    seen[at] = true;
+                }
+                if (apart) f->fnptr_bits = bits;
+            }
         }
         vol_objs_ = prog_.has_volatile || src->vol_locals
             || (src->c_runtime && prog_.cxx && (src->rt_vol || prog_.rt_vol_global));

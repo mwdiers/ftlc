@@ -505,6 +505,7 @@ struct Function {
     };
     Vec<ArgPiece> arg_pieces;
     Vec<Function*> fnptr_table;
+    u8 fnptr_bits = 0; // the low bits that tell the numbers in the table apart, if few do and are never all zero
     Vec<Vec<u8>> local_consts;
     Vec<i32> local_const_globals;
     Vec<u32> lines;
