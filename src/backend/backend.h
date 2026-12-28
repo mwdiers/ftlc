@@ -179,6 +179,8 @@ inline u64 fp_bits(f64 x, bool single) {
     return bits;
 }
 
+// Where the code starts, from the beginning of a page.
+usize text_start(u32 code_align);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
 
 String object_file(const String& payload);

@@ -136,8 +136,10 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 
 }
 
+usize text_start(u32 code_align) { return (headers_size + code_align - 1) & ~usize(code_align - 1); }
+
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
-    usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
+    usize text_off = text_start(img.code_align);
     u64 text_addr = image_base + text_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
     Vec<i32> work;
