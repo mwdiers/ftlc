@@ -1900,8 +1900,12 @@ Stmt* Parser::local_decl() {
                         && (!cxx() || gname != name || table_[gname][i].ns == cur_ns_))
                         g = static_cast<Var*>(table_[gname][i].p);
             bool cst = cxx() ? decl_const(ty, ds) : c_const;
-            if (!g)
+            if (!g) {
+                usize known = prog_.globals.size();
                 g = outer_var(gname, gname != name ? 0u : cur_ns_, ty, ds.is_tls, cst, dloc, false, gname == name);
+                if (prog_.globals.size() > known && !in_runtime())
+                    (attrs_in(spec_from, pos_).fn & FnAttr::Weak || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
+            }
             {
                 Type *a = Types::unqual(g->ty), *b = Types::unqual(ty);
                 if (a->kind == TypeKind::Array && b->kind == TypeKind::Array && (a->count < 0 || b->count < 0))
