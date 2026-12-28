@@ -1834,7 +1834,9 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                         continue;
                     }
                     if (i->op == Op::Bitcast) {
+                        const bool vector_of_f32 = i->ty == Ty::V128 && i->ops[0]->ty == Ty::F32;
                         become_const(i, i->ty == Ty::I32 ? i32(std::bit_cast<u32>(f32_value(x)))
+                                        : vector_of_f32  ? i64(std::bit_cast<u32>(f32_value(x)))
                                                          : std::bit_cast<i64>(x));
                         changed = true;
                         continue;
