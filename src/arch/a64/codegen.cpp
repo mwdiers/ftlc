@@ -1056,9 +1056,55 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
     bool forwards(const Block* b) const { return fwd_[b->id] != b; }
+    // The order in which the blocks are written. The end of a loop that several branches jump to goes right before the loop's
+    // start: a jump there then runs on into the next round, instead of jumping a second time.
+    Vec<Block*> emit_order_;
+    Vec<u32> emit_at_;
+    void order_blocks() {
+        usize nb = f_.blocks.size();
+        emit_order_.clear();
+        emit_order_.reserve(nb);
+        struct Tail {
+            Block* latch = nullptr;
+            Block* edge = nullptr;
+        };
+        Vec<Tail> tails;
+        Vec<u8> moved;
+        for (Block* h : f_.blocks) {
+            if (!optimized_ || h->loop_depth == 0 || h->id == 0) continue;
+            Tail t;
+            usize backs = 0;
+            for (Block* p : h->preds)
+                if (dominates(h, p)) ++backs, t.latch = p;
+            if (backs != 1) continue;
+            if (t.latch->insts.size() == 1 && t.latch->insts[0]->op == Op::Br && t.latch->preds.size() == 1)
+                t.edge = t.latch, t.latch = t.latch->preds[0];
+            const Inst* end = t.latch->terminator();
+            if (t.latch == h || t.latch->preds.size() < 2 || t.latch->loop_depth != h->loop_depth || t.latch->id < h->id
+                || !end || (end->op != Op::Br && end->op != Op::CondBr))
+                continue;
+            if (tails.empty()) tails.assign(nb, {}), moved.assign(nb, 0);
+            tails[h->id] = t;
+            moved[t.latch->id] = 1;
+            if (t.edge) moved[t.edge->id] = 1;
+        }
+        for (Block* b : f_.blocks) {
+            if (!tails.empty()) {
+                if (moved[b->id]) continue;
+                if (const Tail& t = tails[b->id]; t.latch) {
+                    emit_order_.push_back(t.latch);
+                    if (t.edge) emit_order_.push_back(t.edge);
+                }
+            }
+            emit_order_.push_back(b);
+        }
+        if (emit_order_.size() != nb) fatal("internal: a64: the block order of {} lost a block", f_.name);
+        emit_at_.assign(nb, 0);
+        for (usize k = 0; k < nb; ++k) emit_at_[emit_order_[k]->id] = u32(k);
+    }
     Block* next_block(const Block* b) const {
-        for (usize k = usize(b->id) + 1; k < f_.blocks.size(); ++k)
-            if (!forwards(f_.blocks[k])) return f_.blocks[k];
+        for (usize k = usize(emit_at_[b->id]) + 1; k < emit_order_.size(); ++k)
+            if (!forwards(emit_order_[k])) return emit_order_[k];
         return nullptr;
     }
     void jump(Block* from, Block* to) {
@@ -2094,11 +2140,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (!wrap_) prologue();
         entry_moves();
         find_forwarders();
+        order_blocks();
         usize count = 0;
         for (const Block* b : f_.blocks) count += b->insts.size();
         small_ = count <= 3072;
         block_pos_.assign(f_.blocks.size(), 0);
-        for (Block* b : f_.blocks) {
+        for (Block* b : emit_order_) {
             if (forwards(b)) continue;
             block_pos_[b->id] = a_.pos();
             if (wrap_) {
