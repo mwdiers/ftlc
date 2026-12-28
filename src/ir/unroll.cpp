@@ -1599,6 +1599,130 @@ bool reduce_counter_products(Function& f) {
     return true;
 }
 
+// for (i = start; i < n; i++) ... base[i] ...: when the counter serves only one address and the test, walk a pointer from
+// &base[start] to &base[n]. arm64 loads through it and moves it in one instruction.
+bool walk_single_addresses(Function& f) {
+    Vec<Block*> heads;
+    for (Block* h : f.blocks)
+        if (h->preds.size() == 2)
+            for (Inst* p : h->phis())
+                if (p->ty == Ty::I64
+                    && any_of(p->ops, [&](const Inst* o) { return o->op == Op::Add && o->ops[0] == p && o->ops[1]->is_const(1); })) {
+                    heads.push_back(h);
+                    break;
+                }
+    if (heads.empty()) return false;
+    compute_rpo(f);
+    compute_dominators(f);
+    UseLists uses;
+    uses.build(f);
+    usize known = usize(f.next_id);
+    auto count = [&](const Inst* v) { return usize(uses.of(v).end() - uses.of(v).begin()); };
+    auto small = [](const Inst* v) { // an int, or an int and a small constant
+        if (v->op == Op::Add && v->ops[1]->is_const() && v->ops[1]->imm >= -(1 << 16) && v->ops[1]->imm <= (1 << 16)) v = v->ops[0];
+        return v->is_const() ? v->imm >= INT32_MIN && v->imm <= INT32_MAX
+                             : (v->op == Op::SExt || v->op == Op::ZExt) && v->ops[0]->ty == Ty::I32;
+    };
+    Vec<Block*> body;
+    Vec<u8> in;
+    bool changed = false;
+    for (Block* h : heads) {
+        usize back = is_back_edge(h, h->preds[0]) ? 0 : 1;
+        Block* latch = h->preds[back];
+        Block* pre = h->preds[1 - back];
+        Inst* t = latch->insts.back();
+        if (!dominates(h, latch) || is_back_edge(h, pre) || pre->succs.size() != 1 || t->op != Op::CondBr
+            || latch->succs[0] != h || latch->succs[1] == h)
+            continue;
+        Inst* cmp = t->ops[0];
+        Inst* next = cmp->ops.empty() ? nullptr : cmp->ops[0];
+        if (!next || next->ty != Ty::I64 || next->op != Op::Add || !next->ops[1]->is_const(1) || usize(next->id) >= known
+            || usize(cmp->id) >= known || count(cmp) != 1 || count(next) != 2)
+            continue;
+        Inst* iv = next->ops[0];
+        if (iv->op != Op::Phi || iv->block != h || iv->ops[back] != next || count(iv) != 2) continue;
+        Inst* start = iv->ops[1 - back];
+        Inst* n = cmp->ops[1];
+        in.assign(f.blocks.size() + 1, 0);
+        loop_body(h, {latch}, body, in);
+        auto outside = [&](const Inst* v) { return v->is_const() || !in[v->block->id]; };
+        if (!in[next->block->id] || !outside(n)) continue;
+
+        Inst* scaled = uses.of(iv).b[0] == next ? uses.of(iv).b[1] : uses.of(iv).b[0];
+        Inst* addr = scaled;
+        i64 shift = 0;
+        if (scaled->op == Op::Shl && scaled->ops[0] == iv && scaled->ops[1]->is_const() && count(scaled) == 1) {
+            shift = scaled->ops[1]->imm, addr = uses.of(scaled).b[0];
+            if (shift < 1 || shift > 4 || !small(n) || !small(start)) continue; // more could wrap around to the end
+        }
+        if (addr->op != Op::Add || addr->ty != Ty::I64 || addr->ops[0] == addr->ops[1]) continue;
+        Inst* base = addr->ops[addr->ops[0] == scaled ? 1 : 0];
+        Block* b = addr->block;
+        if (!outside(base) || base->is_const() || !in[b->id] || !dominates(b, latch)) continue;
+        Inst* last = nullptr;
+        bool plain = true;
+        for (Inst* u : uses.of(addr)) {
+            plain &= u->block == b && ((u->op == Op::Load && u->ops[0] == addr) || (u->op == Op::Store && u->ops[0] == addr && u->ops[1] != addr))
+                && !is_ivec_ty(u->mem);
+            if (plain && (!last || b->index_of(u) > b->index_of(last))) last = u;
+        }
+        if (!plain || !last) continue;
+        // a base or bound that the loop needs anyway would cost a register
+        auto stays = [&](const Inst* v, const Inst* user) {
+            return !v->is_const() && any_of(uses.of(v), [&](const Inst* u) { return u != user && in[u->block->id]; });
+        };
+        if (stays(base, addr) || stays(n, cmp)) continue;
+        // the loop runs at least once, so it ends at max(n, start + 1)
+        IRBuilder P = IRBuilder(f).before_terminator(pre);
+        Inst* one = P.entry_const(Ty::I64, 1);
+        auto entered = [&](Op lt, Op ge, Op gt, Op le) {
+            return (start->is_const() && n->is_const() && (lt == Op::Slt ? start->imm < n->imm : lt == Op::Sle ? start->imm <= n->imm : u64(start->imm) < u64(n->imm)))
+                || entry_decides(pre, true, [&](const Inst* c, bool taken) -> int {
+                       if (c->ops.size() != 2) return 0;
+                       bool forth = c->ops[0] == start && c->ops[1] == n, other = c->ops[0] == n && c->ops[1] == start;
+                       if (start->is_const() && c->ops[0] == n && c->ops[1]->is_const(start->imm)) other = true;
+                       return (forth && c->op == (taken ? lt : ge)) || (other && c->op == (taken ? gt : le));
+                   });
+        };
+        Inst* stop;
+        if (cmp->op == Op::Slt || cmp->op == Op::Ult) {
+            bool u = cmp->op == Op::Ult;
+            stop = n;
+            if (!(u ? entered(Op::Ult, Op::Uge, Op::Ugt, Op::Ule) : entered(Op::Slt, Op::Sge, Op::Sgt, Op::Sle))) {
+                Inst* least = P.make(Op::Add, Ty::I64, {start, one});
+                stop = P.make(Op::Select, Ty::I64, {P.make(u ? Op::Ugt : Op::Sgt, Ty::I32, {n, least}), n, least});
+            }
+        } else if (cmp->op == Op::Sle) {
+            stop = n;
+            if (!entered(Op::Sle, Op::Sgt, Op::Sge, Op::Slt))
+                stop = P.make(Op::Select, Ty::I64, {P.make(Op::Sgt, Ty::I32, {n, start}), n, start});
+            stop = P.make(Op::Add, Ty::I64, {stop, one});
+        } else if (cmp->op == Op::Ne && shift == 0) {
+            stop = n;
+        } else {
+            continue;
+        }
+        auto at = [&](Inst* i) {
+            if (shift) i = P.make(Op::Shl, Ty::I64, {i, P.entry_const(Ty::I64, shift)});
+            return P.make(Op::Add, Ty::I64, {base, i});
+        };
+        Inst* first = start->is_const(0) ? base : at(start);
+        Inst* end = at(stop);
+        Inst* p = f.new_inst(Op::Phi, Ty::I64);
+        p->ops = {first, first};
+        h->insert_at(0, p);
+        Inst* pn = IRBuilder(f).at_index(b, b->index_of(last) + 1).make(Op::Add, Ty::I64, {p, P.entry_const(Ty::I64, i64{1} << shift)});
+        set_operand(p, back, pn);
+        for (Inst* u : uses.of(addr)) set_operand(u, 0, p);
+        set_opcode(cmp, Op::Ne);
+        set_operands(cmp, {pn, end});
+        set_operand(iv, back, start);
+        changed = true;
+    }
+    if (changed) eliminate_dead_code(f);
+    return changed;
+}
+
 bool rebase_latch_counters(Function& f) {
     auto counter_of = [](const Inst* x) -> const Inst* {
         if (x->op != Op::Add || (x->ty != Ty::I64 && x->ty != Ty::I32) || !x->ops[1]->is_const()) return nullptr;
