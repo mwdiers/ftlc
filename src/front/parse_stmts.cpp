@@ -1430,8 +1430,8 @@ bool Parser::asm_symbol(Expr* e, String& name) {
     Func* f = nullptr;
     Var* v = nullptr;
     if (i64 id; e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func && constant_int(e, &id)
-                && id >= first_func_id && id - first_func_id < i64(func_by_id_.size()))
-        f = func_by_id_[usize(id - first_func_id)];
+                && func_of_id(id))
+        f = func_of_id(id);
     else if (e->kind == ExprKind::AddrOf && e->a && e->a->kind == ExprKind::Var && e->a->var->global) v = e->a->var;
     else return false;
     name = ".Lftl_symbol" + std::to_string(asm_named_.size());
@@ -1552,13 +1552,15 @@ void Parser::define_asm_calls_by_id() {
     if (!asm_by_id_) return;
     auto scalar = [](const Type* p) { return p->kind <= TypeKind::Ptr || (p->kind == TypeKind::Ref && !p->copy_in); };
     Vec<Func*> targets;
-    for (usize k = 0; k < func_by_id_.size(); ++k) { // may grow: a function used here may take addresses
-        Func* f = func_by_id_[k];
+    for (usize k = 0; k < numbered_funcs_.size(); ++k) { // may grow: a function used here may take addresses
+        Func* f = numbered_funcs_[k];
         bool fits = !(f->cls && !f->is_static) && scalar(f->ty->base)
             && std::ranges::all_of(f->ty->params, scalar);
         if (fits) use(f);
-        targets.push_back(fits ? f->ty->variadic ? asm_variadic_stub(f, asm_by_id_->loc) : f : nullptr);
-        if (k + 1 == func_by_id_.size()) drain_lazy();
+        usize at = usize(func_ids_[f] - first_func_id);
+        if (at >= targets.size()) targets.resize(at + 1);
+        if (fits) targets[at] = f->ty->variadic ? asm_variadic_stub(f, asm_by_id_->loc) : f;
+        if (k + 1 == numbered_funcs_.size()) drain_lazy();
     }
     constexpr bool x64 = target_is_x64;
     constexpr usize entry = x64 ? x64_by_id_entry_size : 4;
