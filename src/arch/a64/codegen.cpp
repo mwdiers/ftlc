@@ -164,6 +164,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     Vec<bool> chain_;
     Vec<Fix> fixes_;
     Vec<usize> block_pos_;
+    usize block_start_ = 0;
     Vec<i64> alloca_off_;
     i64 spill_off_ = 0, slot_ = 8;
     u64 upper_ = 0, lower_ = 0;
@@ -427,7 +428,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (is_asm(i, AsmOp::RegBlob)) used_mask_ |= asm_mask(i, true) & rf_->all_mask;
         remat_.assign(usize(f_.next_id), 0);
         for (Inst* i : insts_of(f_))
-            if (rematerializable(i) && skip_[i->id] == Fold::None && is_slot(loc_[i->id]))
+            if ((rematerializable(i) || i->op == Op::Alloca) && skip_[i->id] == Fold::None && is_slot(loc_[i->id]))
                 skip_[i->id] = Fold::Remat, remat_[i->id] = RematValue;
         if (!opt_) return;
         if (any_split_)
@@ -1102,6 +1103,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         record_ = has_call_ || needs_fp_ || stack_params_ || align_ > 16;
         u64 rec = record_ ? 16 : 0;
         u64 base = align_ > 16 ? out_area : out_area + rec + saved, off = 0;
+        // ldp and stp reach 504 bytes: spilled values go below the locals if that lets them all be read in pairs.
+        u64 spills = u64(slot_ * n_spills_);
+        bool spills_first = base + spills <= 512;
+        if (spills_first) spill_off_ = i64(base), off = spills;
         for (Inst* i : insts_of(f_)) {
             if (i->dead || i->op != Op::Alloca) continue;
             u64 al = max<u64>(i->align(), 8);
@@ -1110,8 +1115,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             off += max<u64>(u64(i->imm), 1);
         }
         off = (off + slot_ - 1) & ~u64(slot_ - 1);
-        spill_off_ = i64(base + off);
-        u64 locals = (off + u64(slot_ * n_spills_) + 15) & ~u64{15};
+        if (!spills_first) spill_off_ = i64(base + off), off += spills;
+        u64 locals = (off + 15) & ~u64{15};
         if (locals >= u64{1} << 31) fatal("stack frame of '{}' exceeds 2 GiB", codegen_fn);
         upper_ = rec + saved + (align_ > 16 ? 0 : locals);
         lower_ = out_area + (align_ > 16 ? locals + align_ : 0);
@@ -1206,8 +1211,35 @@ class FuncGen : public FuncAlloc<FuncGen> {
     i64 slot_off(i32 l) const { return spill_off_ + slot_ * (-1 - l); }
     i32 loc_of(const Inst* v) const { return skip_[v->id] == Fold::Remat ? no_loc : loc_[v->id]; }
 
+    struct StackAccess {
+        usize end = 0;
+        u32 size = 0, opc = 0, rt = 0;
+        bool fp = false;
+        i64 off = 0;
+    } last_;
+    // Makes one ldp or stp of an access to the stack and the one right before it, if they are neighbors.
+    bool joins_last(const StackAccess& s) {
+        i64 w = i64{1} << s.size, at = min(s.off, last_.off);
+        if (!optimized_ || last_.end != a_.pos() || last_.end == block_start_ || s.size < 2 || s.size != last_.size || s.opc > 1
+            || s.opc != last_.opc || s.fp != last_.fp || (s.off != last_.off + w && s.off != last_.off - w) || at % w
+            || at < -64 * w || at > 63 * w || (s.opc == 1 && s.rt == last_.rt))
+            return false;
+        bool load = s.opc == 1, up = at == last_.off;
+        u32 a = up ? last_.rt : s.rt, b = up ? s.rt : last_.rt;
+        a_.set(a_.pos() - 4, s.size == 4 ? ldstp_q(load, 2, a, b, SP, i32(at))
+                             : s.size == 3 ? ldstp(load, s.fp, 2, a, b, SP, i32(at))
+                                           : ldstp_w(load, s.fp, a, b, SP, i32(at)));
+        last_.end = 0;
+        return true;
+    }
     void mem_access(u32 size, u32 opc, bool fp, u32 rt, u32 base, i64 off) {
         u64 bytes = u64{1} << size;
+        if (base == SP) {
+            StackAccess s{0, size, opc, rt, fp, off};
+            if (joins_last(s)) return;
+            i64 w = i64(bytes);
+            if (off >= -256 && (off < 256 || (off % w == 0 && off / w < 4096))) s.end = a_.pos() + 4, last_ = s;
+        }
         if (off >= 0 && off % i64(bytes) == 0 && off / i64(bytes) < 4096) {
             a_.ins(ldst_uimm(size, opc, fp, rt, base, u32(off)));
         } else if (off >= -256 && off < 256) {
@@ -1711,7 +1743,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         Inst* x = a->ops[1];
         bool konst = x->op == Op::Const && skip_[x->id] == Fold::Remat;
         if (konst && paged(base)) return page(base, x->imm);
-        Addr r = base->op == Op::Alloca && skip_[base->id] == Fold::Remat ? Addr{SP, alloca_off_[base->id]} : Addr{Rn(base, S1)};
+        Addr r = konst && base->op == Op::Alloca && skip_[base->id] == Fold::Remat ? Addr{SP, alloca_off_[base->id]} : Addr{Rn(base, S1)};
         if (konst) {
             r.off += x->imm;
             return r;
@@ -2777,7 +2809,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         block_pos_.assign(f_.blocks.size(), 0);
         for (Block* b : emit_order_) {
             if (forwards(b)) continue;
-            block_pos_[b->id] = a_.pos();
+            block_pos_[b->id] = block_start_ = a_.pos();
             if (wrap_) {
                 framed_ = framed_blocks_[b->id];
                 if (wrap_roots_[b->id]) prologue();
