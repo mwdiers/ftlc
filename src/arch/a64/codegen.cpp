@@ -653,6 +653,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
                        && (b->insts[p]->op == Op::Load || b->insts[p]->op == Op::Store))
                     --p;
                 made.push_back({b, i32(p), d});
+                if (c->op == Op::VOp && !movi_vconst_insn(c)) { // its number must come first, wherever that is placed
+                    Inst* k = f_.new_inst(Op::Const, c->ops[0]->ty);
+                    k->imm = c->ops[0]->imm;
+                    d->ops = {k};
+                    made.push_back({b, i32(p), k}); // of two at one place, the later goes in front
+                }
             }
             for (const auto& s : sites) set_operand(s.first, s.second, node[home(s)->id].rep);
             for (Block* b : path) node[b->id] = {0, false, false, node[b->id].depth, INT32_MAX, nullptr};
