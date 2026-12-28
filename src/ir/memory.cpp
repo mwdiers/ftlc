@@ -90,7 +90,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             }
     }
     for (Block* b : f.blocks) {
-        if (!target_has_x86_vector_ops || !any_v128) break;
+        if (!target_has_vec128_int || !any_v128) break;
         const Vec<Inst*>& v = b->insts;
         for (usize k = 0; k < v.size(); ++k) {
             auto zero_at = [&](const Inst* st, i64& off) -> Inst* {
@@ -271,7 +271,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             Vec<Inst*> seq;
             Vec<Pair<i64, Inst*>> vals;
             auto sb = IRBuilder(f).collect(b, seq);
-            bool vec = (target_has_x86_vector_ops && m->align() >= 16 && m->imm % m->align() == 0)
+            bool vec = (arch_info.arch != Arch::A64 && target_has_vec128_int && m->align() >= 16 && m->imm % m->align() == 0)
                 || (arch_info.arch == Arch::A64 && m->align() >= 16 && m->imm % 16 == 0);
             i64 vw = arch_info.arch == Arch::A64 ? 16 : m->align();
             Ty vt = vw == 64 ? Ty::V512 : vw == 32 ? Ty::V256 : Ty::V128;
@@ -1821,7 +1821,7 @@ struct ReloadTree {
             const Inst* a = x->block == b ? x->ops[j] : x;
             return same_value(a, y) || (need && same_value(reload_peel(a, need), reload_peel(y, need)));
         }
-        if (depth > 3) return false;
+        if (depth > 3 || !reload_arith(x->op)) return false;
         if (need) y = reload_peel(y, need);
         int wide = reload_ext_width(x->op);
         if (wide && need && wide >= need) return alike(x->ops[0], y, need, depth + 1);
@@ -2050,7 +2050,7 @@ bool forward_stores_through_joins(Function& f) {
                 if (!apart) continue;
             }
             if (op == Op::Load && l->ty == Ty::V128) {
-                if (header && target_has_x86_vector_ops && l->mem == Ty::V128 && l->ops[0]->block != b)
+                if (header && target_has_vec128_int && l->mem == Ty::V128 && l->ops[0]->block != b)
                     changed |= join_fwd_forward_packet(f, tails, vals, b, k);
             } else if (op == Op::Load && k < 8) {
                 if (((l->ty == l->mem && (l->ty == Ty::I32 || l->ty == Ty::I64 || l->ty == Ty::F64 || l->ty == Ty::F32))
@@ -2097,14 +2097,11 @@ bool vector_word_loads(Function& f) {
 }
 
 bool vector_lane_accesses(const Module& m, Function& f) {
-    bool a64 = arch_info.arch == Arch::A64;
-    if (!target_has_x86_vector_ops && !a64) return false;
-    if ((!a64 && !m.gnu_vectors) || f.is_runtime) return false;
+    if constexpr (!target_has_vec128_int) return false;
+    if ((!m.gnu_vectors && !target_has_neon) || f.is_runtime) return false;
     u64 isa = f.low_isa ? f.low_isa : isa_of(m.isa, f);
-    auto cand = [&](const Inst* i) {
-        return i->op == Op::Alloca && (a64 ? i->imm == 16 : (i->imm == 16 || i->imm == 32 || i->imm == 64));
-    };
-    if ((!a64 && !(isa & Sse41)) || !any_of(f.blocks[0]->insts, cand)) return false;
+    auto cand = [](const Inst* i) { return i->op == Op::Alloca && (i->imm == 16 || i->imm == 32 || i->imm == 64); };
+    if (!(target_has_neon || (isa & Sse41)) || !any_of(f.blocks[0]->insts, cand)) return false;
     bool vec = false;
     for (const Inst* i : insts_of(f)) {
         if (i->op == Op::Syscall) return false;
@@ -2150,12 +2147,12 @@ bool vector_lane_accesses(const Module& m, Function& f) {
     for (const Acc& x : acc) {
         i64 w = width[x.a->id], s = ty_size(x.i->mem);
         if (w > 0 && x.i->op == Op::Store && !is_ivec_ty(x.i->mem)
-            && (a64 || s < 2 || w == 64 || (w == 32 && (s < 4 || !(isa & Avx2)))))
+            && (s < 2 || w == 64 || (w == 32 && (s < 4 || !(isa & Avx2)))))
             width[x.a->id] = -1;
     }
     Replacer rep(f);
     bool any = false;
-    if (a64) {
+    if constexpr (target_has_neon) {  // elements copied one by one
         bool have_cand = false;
         for (const Acc& x : acc)
             if (width[x.a->id] == 16 && scalar[x.a->id] && !is_ivec_ty(x.i->mem)) { have_cand = true; break; }
@@ -2215,14 +2212,14 @@ bool vector_lane_accesses(const Module& m, Function& f) {
                         Inst* f64 = ib.make(Op::Bitcast, Ty::F64, {v});
                         ib.store(Ty::F64, dptr, f64)->tbaa = TbaaAny;
                         Inst* w2 = ib.make(Op::VToInt, Ty::I32, {v});
-                        w2->imm = neon_imm(NeonForm::ToGpr, 0x0E143C00);
+                        w2->imm = i64(VToIntKind::Extract) | 2 << 8 | 4 << 16;
                         ib.store(Ty::I32, ib.offset(dptr, 8), w2)->tbaa = TbaaAny;
                     } else if (total == 8) {
                         Inst* f64 = ib.make(Op::Bitcast, Ty::F64, {v});
                         ib.store(Ty::F64, dptr, f64)->tbaa = TbaaAny;
                     } else {
                         Inst* w0 = ib.make(Op::VToInt, Ty::I32, {v});
-                        w0->imm = neon_imm(NeonForm::ToGpr, 0x0E043C00);
+                        w0->imm = i64(VToIntKind::Low32);
                         ib.store(Ty::I32, dptr, w0)->tbaa = TbaaAny;
                     }
                     for (usize q = 0; q < sts.size(); ++q) kill(sts[q]), kill(lds[q]);
@@ -2230,49 +2227,13 @@ bool vector_lane_accesses(const Module& m, Function& f) {
                 }
             }
         }
-        for (const Acc& x : acc) {
-            Inst *i = x.i, *a = x.a;
-            if (i->dead || i->op != Op::Load || width[a->id] != 16 || !scalar[a->id] || is_ivec_ty(i->mem)) continue;
-            i64 s = ty_size(i->mem), j = x.at / s;
-            IRBuilder b = IRBuilder(f).before(i);
-            Inst* v = b.load(Ty::V128, Ty::V128, a);
-            bool fp = i->mem == Ty::F32 || i->mem == Ty::F64;
-            Inst* e = nullptr;
-            if (fp && j == 0) {
-                e = b.make(Op::Bitcast, i->mem, {v});
-                if (i->ty != i->mem) e = b.make(Op::FExt, i->ty, {e});
-            } else {
-                Ty it = s == 8 ? Ty::I64 : Ty::I32;
-                u32 umov = s == 1 ? (0x0E003C00u | u32(2 * j + 1) << 16)
-                         : s == 2 ? (0x0E003C00u | u32(4 * j + 2) << 16)
-                         : s == 4 ? (0x0E003C00u | u32(8 * j + 4) << 16)
-                                  : (0x4E003C00u | u32(16 * j + 8) << 16);
-                e = b.make(Op::VToInt, it, {v});
-                e->imm = neon_imm(NeonForm::ToGpr, umov);
-                if (fp) {
-                    e = b.make(Op::Bitcast, i->mem, {e});
-                    if (i->ty != i->mem) e = b.make(Op::FExt, i->ty, {e});
-                } else {
-                    if (i->mem_signed && s == 1) e = b.make(Op::SExt8, Ty::I32, {e});
-                    if (i->mem_signed && s == 2) e = b.make(Op::SExt16, Ty::I32, {e});
-                    if (i->ty == Ty::I64 && it == Ty::I32) e = b.make(i->mem_signed ? Op::SExt : Op::ZExt, Ty::I64, {e});
-                }
-            }
-            rep.set(i, e);
-            i->dead = true;
-            any = true;
-        }
-        if (any) {
-            rep.apply(f, true);
-            if (dead_stores)
-                for (Block* b : f.blocks) b->erase_if([](Inst* i) { return i->dead; });
-        }
-        return any;
+        if (dead_stores)
+            for (Block* b : f.blocks) b->erase_if([](Inst* i) { return i->dead; });
     }
     for (const Acc& x : acc) {
         Inst *i = x.i, *a = x.a;
         i64 w = width[a->id], s = ty_size(i->mem);
-        if (w <= 0 || !scalar[a->id] || is_ivec_ty(i->mem)) continue;
+        if (i->dead || w <= 0 || !scalar[a->id] || is_ivec_ty(i->mem)) continue;
         Ty vt = w == 64 ? Ty::V512 : w == 32 ? Ty::V256 : Ty::V128;
         IRBuilder b = IRBuilder(f).before(i);
         i64 pb = x.at / w * w, r = x.at - pb;
@@ -2290,6 +2251,12 @@ bool vector_lane_accesses(const Module& m, Function& f) {
                         | q << vop_imm_shift;
             }
             i64 j = r % 16 / s;
+            if (target_has_neon && fp && j == 0) {
+                Inst* e = b.make(Op::Bitcast, i->mem, {c});
+                rep.set(i, i->ty == i->mem ? e : b.make(Op::FExt, i->ty, {e}));
+                i->dead = any = true;
+                continue;
+            }
             Inst* e = b.make(Op::VToInt, it, {c});
             e->imm = j == 0 && s >= 4 ? i64(s == 8 ? VToIntKind::Low64 : VToIntKind::Low32)
                                       : i64(VToIntKind::Extract) | j << 8 | s << 16;

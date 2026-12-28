@@ -5,7 +5,7 @@
 //
 // Each intrinsic is one or more calls of __builtin_ftl_vn(operation, &result, operands...). The low 32 bits of the
 // operation are the instruction with its register fields zero, bits 32-35 say how the operands fill them (see
-// NeonForm in src/ir/ir.h; 0 copies), and bit 36 keeps the second source in v0-v15. __builtin_ftl_vng returns a
+// ArmForm in src/ir/ir.h; 0 copies), and bit 36 keeps the second source in v0-v15. __builtin_ftl_vng returns a
 // general register instead. An operand passed by address is read, and a result is written, in its own size.
 
 //@section-c arm_neon.h

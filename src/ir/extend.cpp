@@ -144,8 +144,8 @@ class ExtFolder {
                 return lanes && lanes < 64 ? F & ~((1ull << lanes) - 1) : 0;
             }
             case Op::VToInt: {
-                if (arch_info.arch != Arch::A64 || (neon_insn(i->imm) & 0xBFE0FC00u) != 0x0E003C00u) return 0;  // umov
-                u32 lane = neon_insn(i->imm) >> 16 & 31;
+                if (!(i->imm & vop_arm) || (arm_insn(i->imm) & 0xBFE0FC00u) != 0x0E003C00u) return 0;  // umov
+                u32 lane = arm_insn(i->imm) >> 16 & 31;
                 return lane & 1 ? F & ~0xffull : lane & 2 ? F & ~0xffffull : lane & 4 ? F & ~0xffffffffull : 0;
             }
             case Op::ZExt: return c(0) | 0xffffffff00000000ull;
@@ -968,16 +968,8 @@ bool drop_undemanded_extensions(Function& f) {
             case Op::And:
                 if (u->ops[1 - j]->is_const()) return d & u64(u->ops[1 - j]->imm) & F;
                 return d & F;
-            case Op::Or:
-            case Op::Xor:
-            case Op::Not:
-            case Op::Copy:
-            case Op::Phi:
-            case Op::Trunc: return d & F;
-            case Op::Add:
-            case Op::Sub:
-            case Op::Mul:
-            case Op::Neg: return below(d) & F;
+            case Op::Or: case Op::Xor: case Op::Not: case Op::Copy: case Op::Phi: case Op::Trunc: return d & F;
+            case Op::Add: case Op::Sub: case Op::Mul: case Op::Neg: return below(d) & F;
             case Op::ZExt8: return d & 0xff;
             case Op::ZExt16: return d & 0xffff;
             case Op::ZExt: return d & 0xffffffffull;

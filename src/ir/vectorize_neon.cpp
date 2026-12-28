@@ -3,6 +3,7 @@
 
 #include "ir/alias.h"
 #include "ir/cfg.h"
+#include "ir/loop_driver.h"
 #include "ir/passes.h"
 #include "ir/util.h"
 
@@ -348,16 +349,16 @@ class NeonGraph {
     IRBuilder ib() const { return IRBuilder(f_).collect(at_, *seq_); }
     void begin(Block* at, Vec<Inst*>* seq, Block* pre) { at_ = at, seq_ = seq, pre_ = pre; }
     IRBuilder outer() const { return pre_ ? IRBuilder(f_).before_terminator(pre_) : ib(); }
-    Inst* vop(const IRBuilder& b, NeonForm form, u32 insn, InitList<Inst*> ops) {
+    Inst* vop(const IRBuilder& b, ArmForm form, u32 insn, InitList<Inst*> ops) {
         IRBuilder c = b;
         Inst* i = c.make(Op::VOp, Ty::V128, ops);
-        i->imm = neon_imm(form, insn);
+        i->imm = arm_imm(form, insn);
         return i;
     }
-    Inst* vop(u32 insn, Inst* a) { return vop(ib(), NeonForm::Unary, insn, {a}); }
-    Inst* vop(u32 insn, Inst* a, Inst* b) { return vop(ib(), NeonForm::Binary, insn, {a, b}); }
-    Inst* tied(u32 insn, Inst* d, Inst* a) { return vop(ib(), NeonForm::Tied, insn, {d, a}); }
-    Inst* tied(u32 insn, Inst* d, Inst* a, Inst* b) { return vop(ib(), NeonForm::Tied, insn, {d, a, b}); }
+    Inst* vop(u32 insn, Inst* a) { return vop(ib(), ArmForm::Unary, insn, {a}); }
+    Inst* vop(u32 insn, Inst* a, Inst* b) { return vop(ib(), ArmForm::Binary, insn, {a, b}); }
+    Inst* tied(u32 insn, Inst* d, Inst* a) { return vop(ib(), ArmForm::Tied, insn, {d, a}); }
+    Inst* tied(u32 insn, Inst* d, Inst* a, Inst* b) { return vop(ib(), ArmForm::Tied, insn, {d, a, b}); }
     static u32 sized(u32 insn, int w) { return insn | u32(log2_of(w)) << 22; }
 
     Inst* constants(const Vec<i64>& v, usize from, int w) {
@@ -381,14 +382,14 @@ class NeonGraph {
             if (n->kind == VKind::Splat) {
                 auto pb = outer();
                 Inst* x = n->scalar->is_const() ? pb.entry_const(n->ty, n->scalar->imm) : n->scalar;
-                Inst* s = vop(pb, NeonForm::FromGpr, Neon::dup[log2_of(w)], {x});
+                Inst* s = vop(pb, ArmForm::FromGpr, Neon::dup[log2_of(w)], {x});
                 out.assign(usize(regs), s);
             } else {
                 Vec<i64> steps = n->table;
                 if (n->kind == VKind::Ramp)
                     for (int k = 0; k < max(lanes_, 16 / w); ++k) steps.push_back(i64(u64(n->imm) * u64(k)));
                 Vec<Inst*> made;
-                Inst* s = n->kind == VKind::Ramp ? vop(ib(), NeonForm::FromGpr, Neon::dup[log2_of(w)], {n->scalar}) : nullptr;
+                Inst* s = n->kind == VKind::Ramp ? vop(ib(), ArmForm::FromGpr, Neon::dup[log2_of(w)], {n->scalar}) : nullptr;
                 for (int r = 0; r < regs; ++r) {
                     Inst* c = constants(steps, usize(r * 16 / w), w);
                     made.push_back(s ? vop(sized(Neon::add, w), s, c) : c);
@@ -445,7 +446,7 @@ class NeonGraph {
     Inst* to_scalar(const IRBuilder& b, Inst* v, int w, u32 insn = 0) {
         IRBuilder c = b;
         Inst* r = c.make(Op::VToInt, w == 8 ? Ty::I64 : Ty::I32, {v});
-        r->imm = neon_imm(NeonForm::ToGpr, insn ? insn : w == 8 ? Neon::umov_d0 : Neon::umov_s0);
+        r->imm = arm_imm(ArmForm::ToGpr, insn ? insn : w == 8 ? Neon::umov_d0 : Neon::umov_s0);
         return r;
     }
 
@@ -563,7 +564,7 @@ class NeonGraph {
                 auto pb = outer();
                 Inst* s = pb.make(Op::And, n->b->ty, {n->b->scalar, pb.entry_const(n->b->ty, 8 * w - 1)});
                 if (n->kind != VKind::ShlV) s = pb.make(Op::Neg, n->b->ty, {s});
-                s = vop(pb, NeonForm::FromGpr, Neon::dup[0], {s});
+                s = vop(pb, ArmForm::FromGpr, Neon::dup[0], {s});
                 u32 insn = sized(n->kind == VKind::SarV ? Neon::sshl : Neon::ushl, w);
                 for (Inst* x : get(n->a, w)) r.push_back(vop(insn, x, s));
                 break;
@@ -811,6 +812,10 @@ class NeonLoops {
     bool match_shape(Block* b) {
         b_ = b, blocks_.clear(), always_.clear(), exiting_.clear();
         if (b->vector_loop || b->preds.size() != 2) return false;
+        if (any_of(b->preds, [](const Block* p) {  // the last iterations of a loop that is in vectors already
+                return p->vector_loop || any_of(p->preds, [](const Block* q) { return q->vector_loop; });
+            }))
+            return false;
         Block* latch = nullptr;
         for (usize k = 0; k < 2 && !latch; ++k) {
             Vec<Block*> todo{b->preds[k]};
@@ -1137,6 +1142,8 @@ class NeonLoops {
         if (accesses_.empty() || (!stores && results_.empty())) return false;
         int lanes = !results_.empty() ? int(max(i64{16} / narrowest, min(i64{16}, i64{32} / narrowest)))
             : int(narrowest == 1 ? 16 : 32 / narrowest);
+        const bool extremes = !stores && !results_.empty() && std::ranges::all_of(results_, [](const Result& r) { return r.op == Op::Select; });
+        if (extremes) lanes = 16;
         i64 trips = constant_trips();
         while (trips > 0 && trips < lanes && lanes > 4) lanes /= 2;
         if ((trips > 0 && trips < lanes) || lanes * narrowest < 8) return false;
@@ -1381,9 +1388,9 @@ class NeonLoops {
         for (Result& r : results_) {
             int w = r.phi->ty == Ty::I64 ? 8 : 4;
             Inst* from = nullptr;
-            if (r.op == Op::Select) from = g.vop(gb, NeonForm::FromGpr, Neon::dup[log2_of(w)], {r.phi->ops[pre_idx_]});
-            else if (r.op == Op::And) from = g.vop(gb, NeonForm::FromGpr, Neon::dup[3], {k64(-1)});
-            else from = zero = zero ? zero : g.vop(gb, NeonForm::FromGpr, Neon::dup[3], {k64(0)});
+            if (r.op == Op::Select) from = g.vop(gb, ArmForm::FromGpr, Neon::dup[log2_of(w)], {r.phi->ops[pre_idx_]});
+            else if (r.op == Op::And) from = g.vop(gb, ArmForm::FromGpr, Neon::dup[3], {k64(-1)});
+            else from = zero = zero ? zero : g.vop(gb, ArmForm::FromGpr, Neon::dup[3], {k64(0)});
             for (int k = 0; k < g.registers(w); ++k) r.acc.push_back(phi(Ty::V128, from));
         }
         auto at = [&](Inst* base, i64 off) { return off ? vb.make(Op::Add, Ty::I64, {base, vb.entry_const(Ty::I64, off)}) : base; };
@@ -1494,12 +1501,12 @@ class NeonLoops {
         }
         for (usize n = acc.size(); n > 1; n = (n + 1) / 2)
             for (usize k = 0; k < n / 2; ++k) {
-                acc[k] = g.vop(mb, NeonForm::Binary, insn, {acc[2 * k], acc[2 * k + 1]});
+                acc[k] = g.vop(mb, ArmForm::Binary, insn, {acc[2 * k], acc[2 * k + 1]});
                 if (n % 2 && k + 1 == n / 2) acc[k + 1] = acc[n - 1];
             }
-        if (extreme) return g.to_scalar(mb, g.vop(mb, NeonForm::Unary, g.sized(r.uns ? (r.is_max ? Neon::umaxv : Neon::uminv) : r.is_max ? Neon::smaxv : Neon::sminv, w), {acc[0]}), w);
+        if (extreme) return g.to_scalar(mb, g.vop(mb, ArmForm::Unary, g.sized(r.uns ? (r.is_max ? Neon::umaxv : Neon::uminv) : r.is_max ? Neon::smaxv : Neon::sminv, w), {acc[0]}), w);
         if (r.op == Op::Add) {
-            Inst* s = g.vop(mb, NeonForm::Unary, w == 8 ? Neon::addp_d : g.sized(Neon::addv, w), {acc[0]});
+            Inst* s = g.vop(mb, ArmForm::Unary, w == 8 ? Neon::addp_d : g.sized(Neon::addv, w), {acc[0]});
             return mb.make(Op::Add, r.phi->ty, {before, g.to_scalar(mb, s, w)});
         }
         Inst* x = mb.make(r.op, Ty::I64, {g.to_scalar(mb, acc[0], 8), g.to_scalar(mb, acc[0], 8, Neon::umov_d1)});
@@ -1733,7 +1740,7 @@ class NeonRows {
                 x->tbaa = l.lanes[0]->tbaa;
                 out.push_back(bytes >= 16      ? x
                                   : bytes == 8 ? b.make(Op::Bitcast, Ty::V128, {x})
-                                               : g_->vop(b, NeonForm::FromGpr, Neon::dup[2], {x}));
+                                               : g_->vop(b, ArmForm::FromGpr, Neon::dup[2], {x}));
             }
         }
     }
