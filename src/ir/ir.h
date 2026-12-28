@@ -527,9 +527,9 @@ struct Function {
     bool exc_always = false;
     bool loops = false;
     i8 dispatch_arg = -1;
-    bool constant_p = false;
+    bool constant_p : 1 = false;
     bool naked_asm : 1 = false;
-    bool asm_called : 1 = false;
+    bool asm_called = false; // set by the threads that lower its callers, so not a bit next to others
     // Code FTLC did not generate is on the other side of the call: arguments follow the platform's C ABI.
     [[nodiscard]] bool platform_args() const { return naked_asm || undefined || asm_called; }
     u8 lowered_scan = 0;
