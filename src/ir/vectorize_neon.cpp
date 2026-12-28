@@ -1303,7 +1303,7 @@ class NeonLoops {
         if (x->op == Op::Add && ops[0]->is_const() && ops[1]->is_const())
             return b.entry_const(x->ty, i64(u64(ops[0]->imm) + u64(ops[1]->imm)));
         Inst* n = b.make(x->op, x->ty, {});
-        n->ops.assign(ops.begin(), ops.end());
+        set_operands(n, ops.begin(), ops.end());
         n->imm = x->imm, n->mem = x->mem;
         made.push_back({x, n});
         return n;
