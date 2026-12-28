@@ -1684,6 +1684,7 @@ bool walk_single_addresses(Function& f) {
             return !v->is_const() && any_of(uses.of(v), [&](const Inst* u) { return u != user && in[u->block->id]; });
         };
         if (stays(base, addr) || stays(n, cmp)) continue;
+        if (cmp->op != Op::Slt && cmp->op != Op::Ult && cmp->op != Op::Sle && (cmp->op != Op::Ne || shift)) continue;
         // the loop runs at least once, so it ends at max(n, start + 1)
         IRBuilder P = IRBuilder(f).before_terminator(pre);
         Inst* one = P.entry_const(Ty::I64, 1);
@@ -1709,10 +1710,8 @@ bool walk_single_addresses(Function& f) {
             if (!entered(Op::Sle, Op::Sgt, Op::Sge, Op::Slt))
                 stop = P.make(Op::Select, Ty::I64, {P.make(Op::Sgt, Ty::I32, {n, start}), n, start});
             stop = P.make(Op::Add, Ty::I64, {stop, one});
-        } else if (cmp->op == Op::Ne && shift == 0) {
-            stop = n;
         } else {
-            continue;
+            stop = n;
         }
         auto at = [&](Inst* i) {
             if (shift) i = P.make(Op::Shl, Ty::I64, {i, P.entry_const(Ty::I64, shift)});
