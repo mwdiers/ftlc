@@ -423,6 +423,27 @@ bool fold_extensions(Function& f) {
     return ExtFolder(f).run();
 }
 
+// long x = i; if (x == 0): compare i itself. The branch then does not wait for the extension, which may only be needed behind it.
+bool compare_before_extending(Function& f) {
+    Vec<Inst*> compares;
+    for (Inst* c : insts_of(f))
+        if (is_int_compare(c->op) && c->ops.size() == 2 && c->ops[0]->ty == Ty::I64 && c->ops[1]->is_const()) compares.push_back(c);
+    bool changed = false;
+    for (Inst* c : compares) {
+        const Inst* e = c->ops[0];
+        i64 k = c->ops[1]->imm;
+        bool ordered_signed = c->op == Op::Slt || c->op == Op::Sle || c->op == Op::Sgt || c->op == Op::Sge;
+        bool equality = c->op == Op::Eq || c->op == Op::Ne;
+        if ((e->op != Op::SExt && e->op != Op::ZExt) || e->ops[0]->ty != Ty::I32) continue;
+        bool fits = e->op == Op::SExt ? k >= INT32_MIN && k <= INT32_MAX && (ordered_signed || equality)
+                                      : k >= 0 && k <= UINT32_MAX && !ordered_signed;
+        if (!fits) continue;
+        set_operands(c, {e->ops[0], IRBuilder(f).entry_const(Ty::I32, i32(k))});
+        changed = true;
+    }
+    return changed;
+}
+
 static bool narrowable(const Inst* v) {
     if (v->ty != Ty::I64) return false;
     if (v->op == Op::Shl) return v->ops[1]->is_const() && v->ops[1]->imm >= 0 && v->ops[1]->imm < 32;

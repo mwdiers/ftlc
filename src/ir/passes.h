@@ -153,6 +153,7 @@ inline constexpr i64 fp_to_u64 = 1;
 bool fold_load_extensions(Function& f, bool& exts, bool& low_half_roots);
 bool fold_load_extensions(Function& f, const Vec<Inst*>& cands, const Vec<u32>& uses, bool cross = false);
 bool load_extension_candidate(const Inst* i);
+bool compare_before_extending(Function& f);
 bool narrow_low_half_arith(Function& f);
 bool zero_extend_unread_signs(Function& f);
 bool drop_undemanded_extensions(Function& f);
