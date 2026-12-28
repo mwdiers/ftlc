@@ -422,17 +422,18 @@ class NeonGraph {
     void accumulate(Vec<Inst*>& acc, VNode* n, int w, bool minus) {
         int nw = n->width;
         bool sign = n->lo < 0;
-        if (!minus && n->kind == VKind::Mul && nw == w && w > 2 && n->users == 1 && lanes_ * w / 2 >= 16) {
+        if (!minus && n->kind == VKind::Mul && nw == w && w > 2 && n->users == 1 && lanes_ * w / 2 >= 8) {
             if (bool uns; halves(n, &uns)) {
                 const Vec<Inst*>&x = get(n->a, w / 2), &y = get(n->b, w / 2);
                 u32 insn = sized(uns ? Neon::umlal : Neon::smlal, w / 2);
                 for (usize k = 0; k < x.size(); ++k) {
                     acc[2 * k] = tied(insn, acc[2 * k], x[k], y[k]);
-                    acc[2 * k + 1] = tied(insn | Neon::high, acc[2 * k + 1], x[k], y[k]);
+                    if (2 * k + 1 < acc.size()) acc[2 * k + 1] = tied(insn | Neon::high, acc[2 * k + 1], x[k], y[k]);
                 }
                 return;
             }
         }
+        if (!minus && nw && nw * 2 < w && lanes_ * nw == 8) nw *= 2;
         if (!minus && nw && nw < w && lanes_ * nw >= 16) {
             Vec<Inst*> x = get(n, nw);
             for (; nw * 2 < w; nw *= 2)
@@ -747,6 +748,8 @@ class NeonLoops {
     Optional<NeonGraph> g_;
     Vec<Pair<const Inst*, VNode*>> values_;
     Vec<Inst*> links_; // instructions of results_
+    int lanes_ = 0;
+    i64 rest_ = 0; // at most so many iterations are left after the vector loop
 
     bool inside(const Inst* i) const { return contains(blocks_, i->block); }
 
@@ -1147,7 +1150,14 @@ class NeonLoops {
         i64 trips = constant_trips();
         while (trips > 0 && trips < lanes && lanes > 4) lanes /= 2;
         if ((trips > 0 && trips < lanes) || lanes * narrowest < 8) return false;
+        lanes_ = lanes, rest_ = trips > 0 ? trips % lanes : lanes - 1;
+        return build(lanes) && order_allows() && find_live_out();
+    }
+    // The graph for so many lanes. False: something has no node, or it isn't worth it.
+    bool build(int lanes) {
         g_.emplace(f_, lanes);
+        values_.clear();
+        for (Result& r : results_) r.terms.clear();
         for (Access& a : accesses_)
             if (a.i->op == Op::Load) {
                 a.node = g_->node(VKind::Load, a.i->ty);
@@ -1176,7 +1186,7 @@ class NeonLoops {
         if (wraps_.size() > 6) return false;
         for (const Wrap& w : wraps_)
             if (w.step.by && none_of(strides_, [&](const Stride& k) { return k.by == w.step.by; })) return false;
-        if (!g_->choose_widths() || !order_allows() || !find_live_out()) return false;
+        if (!g_->choose_widths()) return false;
         int scalar = 0, vector = g_->cost() + 2;
         for (const Block* x : blocks_)
             for (const Inst* i : x->insts) scalar += i->op != Op::Phi && i->op != Op::Const && i->op != Op::Br;
@@ -1309,13 +1319,61 @@ class NeonLoops {
         return n;
     }
 
+    using Scalars = Vec<Pair<const Inst*, Inst*>>;
+    // One iteration in vectors, with the counters as `scalars` says. Combines the registers `acc` of the results with new terms.
+    void iteration(IRBuilder& vb, Scalars& scalars, Vec<Vec<Inst*>>& acc) {
+        NeonGraph& g = *g_;
+        g.each_ramp([&](VNode* n) { n->scalar = copy(n->scalar, scalars, vb); });
+        auto at = [&](Inst* base, i64 off) { return off ? vb.make(Op::Add, Ty::I64, {base, vb.entry_const(Ty::I64, off)}) : base; };
+        for (Access& a : accesses_) {
+            Inst* base = copy(a.i->ops[0], scalars, vb);
+            int w = int(ty_size(a.i->mem)), regs = g.registers(w), bytes = g.lanes() * w;
+            Ty t = bytes == 4 ? Ty::F32 : bytes == 8 ? Ty::F64 : Ty::V128;
+            if (a.i->op == Op::Load) {
+                if (!a.node->users) continue;
+                Vec<Inst*>& out = a.node->parts[log2_of(w)];
+                for (int k = 0; k < regs; ++k) {
+                    Inst* l = vb.load(t, t, at(base, 16 * k));
+                    l->tbaa = a.i->tbaa;
+                    out.push_back(t != Ty::V128 ? vb.make(Op::Bitcast, Ty::V128, {l}) : l);
+                }
+            } else {
+                const Vec<Inst*> x = g.get(a.value, w);
+                for (int k = 0; k < regs; ++k) {
+                    Inst* y = t != Ty::V128 ? vb.make(Op::Bitcast, t, {x[usize(k)]}) : x[usize(k)];
+                    vb.store(t, at(base, 16 * k), y)->tbaa = a.i->tbaa;
+                }
+            }
+        }
+        for (usize i = 0; i < results_.size(); ++i) {
+            const Result& r = results_[i];
+            int w = r.phi->ty == Ty::I64 ? 8 : 4;
+            for (auto& [n, minus] : r.terms) {
+                if (r.op == Op::Add) {
+                    g.accumulate(acc[i], n, w, minus);
+                    continue;
+                }
+                const Vec<Inst*> x = g.get(n, w);
+                for (usize k = 0; k < x.size(); ++k) acc[i][k] = g.vop(combining_insn(r), acc[i][k], x[k]);
+            }
+        }
+    }
+    // Fewer lanes, for what the vector loop leaves: half as many each time.
+    Vec<int> steps_for_rest() {
+        Vec<int> steps;
+        for (int l = lanes_ / 2; l >= 4 && rest_ >= 4 && build(l) && g_->cost() <= 32; l /= 2) steps.push_back(l);
+        if (!build(lanes_)) fatal("internal: a vector loop that is no longer one");
+        return steps;
+    }
+
     void transform() {
+        const Vec<int> steps = steps_for_rest();
         NeonGraph& g = *g_;
         Block *guard = f_.new_block(), *v = f_.new_block(), *m = f_.new_block();
         v->vector_loop = true;
         pre_->succs.replace(b_, guard);
         guard->preds = {pre_};
-        i64 lanes = g.lanes();
+        const i64 lanes = g.lanes(), least = steps.empty() ? lanes : steps.back();
         auto gb = IRBuilder(f_).before_terminator(guard);
         auto k64 = [&](i64 c) { return gb.entry_const(Ty::I64, c); };
         auto wide = [&](Inst* x) { return x->ty == Ty::I64 ? x : gb.make(Op::SExt, Ty::I64, {x}); };
@@ -1336,9 +1394,10 @@ class NeonLoops {
                 n = gb.make(Op::Sub, Ty::I64, {wide(l), wide(r)});
             }
             if (t.slack) n = gb.make(Op::Add, Ty::I64, {n, k64(t.slack)});
-            require(gb.make(Op::Sge, Ty::I32, {n, k64(lanes - 1)}));
+            require(gb.make(Op::Sge, Ty::I32, {n, k64(least - 1)}));
             count = count ? gb.select(gb.make(Op::Slt, Ty::I32, {n, count}), n, count) : n;
         }
+        Inst* less_one = count;
         count = gb.make(Op::Add, Ty::I64, {count, k64(1)});
         for (const Counter& c : counters_) // the first step must not wrap around either
             if (Inst* from = c.phi->ops[pre_idx_]; c.tested && from->ty == Ty::I32 && !(from->is_const() && from->imm >= 0 && from->imm < INT32_MAX))
@@ -1361,7 +1420,17 @@ class NeonLoops {
             require(gb.make(Op::Or, Ty::I32, {after, gb.make(Op::Ule, Ty::I32, {end(o, osize), s})}));
         }
         Inst* done = gb.make(Op::And, Ty::I64, {count, k64(-lanes)});
-        gb.end(ok, v, b_);
+        Block* first_step = steps.empty() ? nullptr : f_.new_block();
+        Block* enough = guard; // where the vector loop starts
+        if (first_step) {
+            enough = f_.new_block();
+            gb.end(ok, enough, b_);
+            enough->preds = {guard};
+            IRBuilder eb(f_, enough);
+            eb.end(eb.make(Op::Sge, Ty::I32, {less_one, k64(lanes - 1)}), v, first_step);
+        } else {
+            gb.end(ok, v, b_);
+        }
         b_->preds.set(pre_idx_, guard);
 
         Vec<Inst*> seq;
@@ -1374,7 +1443,7 @@ class NeonLoops {
             phis.push_back(p);
             return p;
         };
-        Vec<Pair<const Inst*, Inst*>> scalars;
+        Scalars scalars;
         Vec<Inst*> counters, ends;
         for (const Counter& c : counters_) {
             Inst* p = phi(c.phi->ty, c.phi->ops[pre_idx_]);
@@ -1383,54 +1452,20 @@ class NeonLoops {
             if (c.step != 1) n = gb.make(Op::Mul, c.phi->ty, {n, gb.entry_const(c.phi->ty, c.step)});
             ends.push_back(gb.make(Op::Add, c.phi->ty, {c.phi->ops[pre_idx_], n}));
         }
-        g.each_ramp([&](VNode* n) { n->scalar = copy(n->scalar, scalars, vb); });
         Inst* zero = nullptr;
+        Vec<Inst*> none; // what the registers of each result start with
         for (Result& r : results_) {
             int w = r.phi->ty == Ty::I64 ? 8 : 4;
             Inst* from = nullptr;
             if (r.op == Op::Select) from = g.vop(gb, ArmForm::FromGpr, Neon::dup[log2_of(w)], {r.phi->ops[pre_idx_]});
             else if (r.op == Op::And) from = g.vop(gb, ArmForm::FromGpr, Neon::dup[3], {k64(-1)});
             else from = zero = zero ? zero : g.vop(gb, ArmForm::FromGpr, Neon::dup[3], {k64(0)});
+            none.push_back(from);
             for (int k = 0; k < g.registers(w); ++k) r.acc.push_back(phi(Ty::V128, from));
         }
-        auto at = [&](Inst* base, i64 off) { return off ? vb.make(Op::Add, Ty::I64, {base, vb.entry_const(Ty::I64, off)}) : base; };
-        for (Access& a : accesses_) {
-            Inst* base = copy(a.i->ops[0], scalars, vb);
-            int w = int(ty_size(a.i->mem)), regs = g.registers(w);
-            bool half = lanes * w == 8;
-            if (a.i->op == Op::Load) {
-                if (!a.node->users) continue;
-                Vec<Inst*>& out = a.node->parts[log2_of(w)];
-                for (int k = 0; k < regs; ++k) {
-                    Ty t = half ? Ty::F64 : Ty::V128;
-                    Inst* l = vb.load(t, t, at(base, 16 * k));
-                    l->tbaa = a.i->tbaa;
-                    out.push_back(half ? vb.make(Op::Bitcast, Ty::V128, {l}) : l);
-                }
-            } else {
-                const Vec<Inst*> x = g.get(a.value, w);
-                for (int k = 0; k < regs; ++k) {
-                    Inst* y = half ? vb.make(Op::Bitcast, Ty::F64, {x[usize(k)]}) : x[usize(k)];
-                    vb.store(half ? Ty::F64 : Ty::V128, at(base, 16 * k), y)->tbaa = a.i->tbaa;
-                }
-            }
-        }
         Vec<Vec<Inst*>> updated;
-        for (Result& r : results_) {
-            int w = r.phi->ty == Ty::I64 ? 8 : 4;
-            Vec<Inst*> acc = r.acc;
-            for (auto& [n, minus] : r.terms) {
-                if (r.op == Op::Add) {
-                    g.accumulate(acc, n, w, minus);
-                    continue;
-                }
-                const Vec<Inst*> x = g.get(n, w);
-                u32 insn = r.op == Op::And ? Neon::and_ : r.op == Op::Or ? Neon::orr : r.op == Op::Xor ? Neon::eor
-                    : g.sized(extreme_insn(r), w);
-                for (usize k = 0; k < x.size(); ++k) acc[k] = g.vop(insn, acc[k], x[k]);
-            }
-            updated.push_back(std::move(acc));
-        }
+        for (const Result& r : results_) updated.push_back(r.acc);
+        iteration(vb, scalars, updated);
         Vec<Inst*> next;
         for (usize k = 0; k < counters_.size(); ++k)
             next.push_back(vb.make(Op::Add, counters[k]->ty, {counters[k], vb.entry_const(counters[k]->ty, counters_[k].step * lanes)}));
@@ -1442,31 +1477,98 @@ class NeonLoops {
         for (Inst* x : phis) v->append(x);
         for (Inst* x : seq) v->append(x);
         IRBuilder(f_, v).end(more, v, m);
-        v->preds = {guard, v};
+        v->preds = {enough, v};
         m->preds = {v};
 
-        // what the vector loop leaves: for the scalar loop, which does the rest, or for the code behind it
-        IRBuilder mb(f_, m);
-        Vec<Pair<Inst*, Inst*>> left;
-        for (usize k = 0; k < counters_.size(); ++k) {
-            const Counter& c = counters_[k];
-            left.push_back({c.next, ends[k]});
-            if (any_of(live_out_, [&](const auto& l) { return l.first == c.phi; }))
-                left.push_back({c.phi, mb.make(Op::Sub, c.phi->ty, {ends[k], mb.entry_const(c.phi->ty, c.step)})});
-        }
-        for (usize k = 0; k < results_.size(); ++k) left.push_back({results_[k].last, combined(results_[k], updated[k], mb)});
-        auto after = [&](Inst* x) {
-            for (auto& [i, n] : left)
-                if (i == x) return n;
-            return x;
+        // what the vector code leaves: for the scalar loop, which does the rest, or for the code behind it
+        struct Leave {
+            Block* from;
+            Vec<Pair<Inst*, Inst*>> values;
+            Inst* operator()(Inst* x) const {
+                for (auto& [i, n] : values)
+                    if (i == x) return n;
+                return x;
+            }
         };
-        for (Inst* q : b_->phis()) add_operand(q, after(q->ops[back_idx_]));
+        Vec<Leave> leaves;
+        auto leave = [&](Block* from, const Vec<Inst*>& counted, const Vec<Vec<Inst*>>& acc) {
+            IRBuilder mb(f_, from);
+            Leave l{from, {}};
+            for (usize k = 0; k < counters_.size(); ++k) {
+                const Counter& c = counters_[k];
+                l.values.push_back({c.next, counted[k]});
+                if (any_of(live_out_, [&](const auto& o) { return o.first == c.phi; }))
+                    l.values.push_back({c.phi, mb.make(Op::Sub, c.phi->ty, {counted[k], mb.entry_const(c.phi->ty, c.step)})});
+            }
+            for (usize k = 0; k < results_.size(); ++k) l.values.push_back({results_[k].last, combined(results_[k], acc[k], mb)});
+            leaves.push_back(std::move(l));
+        };
+        auto left_over = [&](Block* at, i64 of) {
+            IRBuilder b(f_, at);
+            return b.make(Op::Ne, Ty::I32, {b.make(Op::And, Ty::I64, {count, k64(of - 1)}), k64(0)});
+        };
+        for (usize k = 0; k < results_.size(); ++k) updated[k] = unused_dropped(results_[k], updated[k], 0);
+        Vec<Inst*> at_end = ends;
+        i64 last = lanes;
+        if (first_step) {
+            // One register for each result goes through the steps.
+            IRBuilder lb(f_, m);
+            Vec<Inst*> acc, start;
+            for (usize k = 0; k < results_.size(); ++k) acc.push_back(folded(results_[k], updated[k], lb)), updated[k] = {acc[k]};
+            Block* all_done = f_.new_block();
+            lb.end(left_over(m, lanes), first_step, all_done);
+            all_done->preds = {m};
+            leave(all_done, ends, updated);
+            IRBuilder(f_, all_done).end(nullptr, exit_);
+            for (const Counter& c : counters_) start.push_back(c.phi->ops[pre_idx_]);
+            Block* join = first_step;
+            join->preds = {enough, m};
+            auto merge = [&](Vec<Inst*>& to, const Vec<Inst*>& without) {
+                for (usize k = 0; k < to.size(); ++k) to[k] = IRBuilder(f_, join).make(Op::Phi, to[k]->ty, {without[k], to[k]});
+            };
+            merge(at_end, start), merge(acc, none);
+            for (int l : steps) {
+                if (!build(l)) fatal("internal: a vector step that is no longer one");
+                last = l;
+                Block *x = f_.new_block(), *behind = f_.new_block();
+                IRBuilder jb(f_, join);
+                jb.end(jb.make(Op::Ne, Ty::I32, {jb.make(Op::And, Ty::I64, {count, k64(l)}), k64(0)}), x, behind);
+                x->preds = {join}, behind->preds = {join, x};
+                Vec<Inst*> code;
+                g_->begin(x, &code, guard);
+                auto xb = IRBuilder(f_).collect(x, code);
+                Scalars now;
+                for (usize k = 0; k < counters_.size(); ++k) now.push_back({counters_[k].phi, at_end[k]});
+                Vec<Vec<Inst*>> sums;
+                for (usize k = 0; k < results_.size(); ++k) {
+                    sums.push_back(Vec<Inst*>(usize(g_->registers(results_[k].phi->ty == Ty::I64 ? 8 : 4)), none[k]));
+                    sums[k][0] = acc[k], results_[k].acc = sums[k];
+                }
+                iteration(xb, now, sums);
+                Vec<Inst*> counted, combined;
+                for (usize k = 0; k < counters_.size(); ++k)
+                    counted.push_back(xb.make(Op::Add, at_end[k]->ty, {at_end[k], xb.entry_const(at_end[k]->ty, counters_[k].step * l)}));
+                for (usize k = 0; k < results_.size(); ++k) combined.push_back(folded(results_[k], unused_dropped(results_[k], sums[k], 1), xb));
+                for (Inst* i : code) x->append(i);
+                IRBuilder(f_, x).end(nullptr, behind);
+                join = behind;
+                merge(counted, at_end), merge(combined, acc);
+                at_end = counted, acc = combined;
+            }
+            m = join;
+            for (usize k = 0; k < results_.size(); ++k) updated[k] = {acc[k]};
+        }
+        leave(m, at_end, updated);
+        for (Inst* q : b_->phis()) add_operand(q, leaves.back()(q->ops[back_idx_]));
         usize old = pred_index(exit_, exiting_[0]);
         bool only = exit_->preds.size() == exiting_.size();
-        for (Inst* q : exit_->phis()) add_operand(q, after(q->ops[old]));
-        exit_->preds.push_back(m);
-        mb.end(mb.make(Op::Ne, Ty::I32, {done, count}), b_, exit_);
+        for (const Leave& l : leaves) {
+            for (Inst* q : exit_->phis()) add_operand(q, l(q->ops[old]));
+            exit_->preds.push_back(l.from);
+        }
+        IRBuilder(f_, m).end(left_over(m, last), b_, exit_);
         b_->preds.push_back(m);
+        b_->few_left = last <= 4 && strides_.empty();
         if (!only) return;
         for (auto& [x, unused] : live_out_) {
             Vec<Pair<Inst*, usize>> uses;
@@ -1478,38 +1580,49 @@ class NeonLoops {
             }
             if (uses.empty()) continue;
             Inst* q = IRBuilder(f_).at_index(exit_, 0).make(Op::Phi, x->ty, {});
-            for (const Block* from : exit_->preds) add_operand(q, from == m ? after(x) : x);
+            for (const Block* from : exit_->preds) {
+                Inst* y = x;
+                for (const Leave& l : leaves)
+                    if (l.from == from) y = l(x);
+                add_operand(q, y);
+            }
             for (auto& [i, k] : uses) set_operand(i, k, q);
         }
     }
     static u32 extreme_insn(const Result& r) {
         return r.uns ? (r.is_max ? Neon::umax : Neon::umin) : r.is_max ? Neon::smax : Neon::smin;
     }
-    // One value from the lanes of a result and what it was before the loop.
-    Inst* combined(const Result& r, Vec<Inst*> acc, IRBuilder& mb) {
-        NeonGraph& g = *g_;
-        int w = r.phi->ty == Ty::I64 ? 8 : 4;
-        Inst* before = r.phi->ops[pre_idx_];
-        bool extreme = r.op == Op::Select;
-        u32 insn = r.op == Op::And ? Neon::and_ : r.op == Op::Or ? Neon::orr : r.op == Op::Xor ? Neon::eor
-            : g.sized(extreme ? extreme_insn(r) : Neon::add, w);
-        if (r.op == Op::Add) { // registers that no term used are zero
-            usize n = 0;
-            for (usize k = 0; k < acc.size(); ++k)
-                if (acc[k] != r.acc[k]) acc[n++] = acc[k];
-            acc.resize(n);
-        }
+    u32 combining_insn(const Result& r) const {
+        return r.op == Op::And ? Neon::and_ : r.op == Op::Or ? Neon::orr : r.op == Op::Xor ? Neon::eor
+            : NeonGraph::sized(r.op == Op::Select ? extreme_insn(r) : Neon::add, r.phi->ty == Ty::I64 ? 8 : 4);
+    }
+    // Without the registers, from the k-th, that no term of a sum used: they are zero.
+    static Vec<Inst*> unused_dropped(const Result& r, Vec<Inst*> acc, usize k) {
+        usize n = k;
+        for (; k < acc.size(); ++k)
+            if (r.op != Op::Add || acc[k] != r.acc[k]) acc[n++] = acc[k];
+        acc.resize(n);
+        return acc;
+    }
+    Inst* folded(const Result& r, Vec<Inst*> acc, IRBuilder& b) {
         for (usize n = acc.size(); n > 1; n = (n + 1) / 2)
             for (usize k = 0; k < n / 2; ++k) {
-                acc[k] = g.vop(mb, ArmForm::Binary, insn, {acc[2 * k], acc[2 * k + 1]});
+                acc[k] = g_->vop(b, ArmForm::Binary, combining_insn(r), {acc[2 * k], acc[2 * k + 1]});
                 if (n % 2 && k + 1 == n / 2) acc[k + 1] = acc[n - 1];
             }
-        if (extreme) return g.to_scalar(mb, g.vop(mb, ArmForm::Unary, g.sized(r.uns ? (r.is_max ? Neon::umaxv : Neon::uminv) : r.is_max ? Neon::smaxv : Neon::sminv, w), {acc[0]}), w);
+        return acc[0];
+    }
+    // One value from the lanes of a result and what it was before the loop.
+    Inst* combined(const Result& r, const Vec<Inst*>& acc, IRBuilder& mb) {
+        NeonGraph& g = *g_;
+        int w = r.phi->ty == Ty::I64 ? 8 : 4;
+        Inst *before = r.phi->ops[pre_idx_], *x = folded(r, acc, mb);
+        if (r.op == Op::Select) return g.to_scalar(mb, g.vop(mb, ArmForm::Unary, g.sized(r.uns ? (r.is_max ? Neon::umaxv : Neon::uminv) : r.is_max ? Neon::smaxv : Neon::sminv, w), {x}), w);
         if (r.op == Op::Add) {
-            Inst* s = g.vop(mb, ArmForm::Unary, w == 8 ? Neon::addp_d : g.sized(Neon::addv, w), {acc[0]});
+            Inst* s = g.vop(mb, ArmForm::Unary, w == 8 ? Neon::addp_d : g.sized(Neon::addv, w), {x});
             return mb.make(Op::Add, r.phi->ty, {before, g.to_scalar(mb, s, w)});
         }
-        Inst* x = mb.make(r.op, Ty::I64, {g.to_scalar(mb, acc[0], 8), g.to_scalar(mb, acc[0], 8, Neon::umov_d1)});
+        x = mb.make(r.op, Ty::I64, {g.to_scalar(mb, x, 8), g.to_scalar(mb, x, 8, Neon::umov_d1)});
         if (w == 4) x = mb.make(Op::Trunc, Ty::I32, {mb.make(r.op, Ty::I64, {x, mb.make(Op::Shr, Ty::I64, {x, mb.entry_const(Ty::I64, 32)})})});
         return mb.make(r.op, r.phi->ty, {before, x});
     }

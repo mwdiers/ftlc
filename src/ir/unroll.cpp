@@ -111,6 +111,7 @@ class Unroller {
     }
 
     bool try_loop(Block* b) {
+        if (b->few_left) return false;
         Inst* t = b->terminator();
         Inst* tc = t && t->op == Op::CondBr ? t->ops[0] : nullptr;
         Op old_op = tc ? tc->op : Op::Ne;

@@ -275,6 +275,7 @@ struct alignas(64) Block {
     bool vector_loop : 1 = false;
     bool in_handler : 1 = false;
     bool lane_rest : 1 = false;
+    bool few_left : 1 = false; // of a loop: three iterations at most, after vector code
     bool likely_case : 1 = false;
     i16 loop_depth = 0;
     i32 rpo = -1;
