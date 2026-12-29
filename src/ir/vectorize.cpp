@@ -147,6 +147,11 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         return target_has_neon && f32_ && !walk_ && !rev_ && d.take(d.fwd(shift), base);
     }
     bool int_lanes() const { return target_has_neon && !f32_ && !walk_ && !rev_; }
+    // Beside 32-bit floats: comparisons, what they choose between, and arithmetic on 32-bit integers.
+    bool chosen_lane(const Inst* i) const {
+        return target_has_neon && !arms_.arm
+            && (is_fcompare(i->op) || i->op == Op::Select || (f32_ && (int_lane_op(i) || (i->op == Op::Neg && i->ty == Ty::I32))));
+    }
     bool match_sum(Inst* phi, Block* b, const CountedLoop& c) {
         Inst* u = phi->ops[c.back_idx];
         Inst* a = f32_ && u->op == Op::FRound32 ? u->ops[0] : u;
@@ -285,7 +290,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         Ty mem = f32 ? Ty::F32 : Ty::F64;
         auto indexed = [&](Inst* a, Inst** base) { return address(a, c.iv, b, base); };
         InstMap<u8> rounded_to_float(f_);
-        InstMap<u8> int32_lane(f_);
+        InstMap<u8> int32_lane(f_), choice(f_);
         InstMap<u8> abs_piece(f_), uses(f_);
         bool any_abs = false;
         for (Inst* i : b->insts) {
@@ -312,7 +317,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             refused_at_ = i;
             if constexpr (!target_has_x86_vector_ops)
                 if ((i->op != Op::Shl && i->op != Op::Add && i->op != Op::Sub && !(f32 && i->op == Op::FRound32) && !sum_part(i)
-                     && !(int_lanes() && (int_lane_op(i) || i->op == Op::Trunc || i->op == Op::SIToF))
+                     && !chosen_lane(i) && !(int_lanes() && (int_lane_op(i) || i->op == Op::Trunc || i->op == Op::SIToF))
                      && !abs_piece[i] && !(any_abs && (i->op == Op::Bitcast || i->op == Op::FExt))
                      && !(f32 && target_has_neon && (i->op == Op::FExt || i->op == Op::FTrunc || i->op == Op::SIToF || i->op == Op::FToSI || small_source(i)))
                      && !target_vector_op(i->op, f32 ? Ty::V128 : Ty::V2F64, mem))
@@ -336,6 +341,25 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     vec[i] = 1;
                     continue;
                 }
+            }
+            if (chosen_lane(i)) {
+                auto int_or_invariant = [&](const Inst* o) { return int32_lane[o] || (!local[o] && o->ty == Ty::I32); };
+                if (is_fcompare(i->op)) {
+                    if (i->ops[0]->ty != Ty::F64 || !vec_or_invariant(i->ops[0]) || !vec_or_invariant(i->ops[1])
+                        || (!vec[i->ops[0]] && !vec[i->ops[1]]))
+                        return false;
+                    choice[i] = 1;
+                } else if (i->op == Op::Select) {
+                    if (!choice[i->ops[0]]) return false;
+                    if (f32 && i->ty == Ty::I32 && int_or_invariant(i->ops[1]) && int_or_invariant(i->ops[2])) int32_lane[i] = 1;
+                    else if (i->ty == Ty::F64 && vec_or_invariant(i->ops[1]) && vec_or_invariant(i->ops[2])) vec[i] = 1;
+                    else return false;
+                } else {
+                    if (!std::ranges::all_of(i->ops, int_or_invariant) || none_of(i->ops, [&](const Inst* o) { return int32_lane[o] != 0; }))
+                        return false;
+                    int32_lane[i] = 1;
+                }
+                continue;
             }
             if (is_fcompare(i->op)) {
                 if ((i != arms_.cond && i != arms_.cond2) || i->ops[0]->ty != Ty::F64 || !vec_or_invariant(i->ops[0])
@@ -501,6 +525,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         for (Inst* i : b->insts)
             for (usize k = 0; k < i->ops.size(); ++k)
                 if ((rounded_to_float[i->ops[k]] && i->op != Op::FRound32 && i->op != Op::FExt)
+                    || (choice[i->ops[k]] && (i->op != Op::Select || k != 0))
                     || (arm_of(i) != 4
                         && ((i->ops[k] == arms_.cond && (i->op != Op::Select || k != 0)) || i->ops[k] == arms_.cond2)))
                     return false;
@@ -747,6 +772,39 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                         Inst* st = vb.make(Op::VMem, Ty::None, {a, mk, get(i->ops[1])});
                         st->imm = x86_vop_maskmov(true, !f32_);
                     }
+                    continue;
+                }
+                if (chosen_lane(i) && !(int_lanes() && int_lane_op(i))) {
+                    auto lane = [&](Inst* x) -> Inst* {
+                        Inst* l = copy.find(x);
+                        if (!l) l = splats.find(x);
+                        if (!l) l = gb.make(Op::Splat, Ty::V128, {x}), l->mem = Ty::I32, splats.set(x, l);
+                        return l;
+                    };
+                    if (is_fcompare(i->op)) {
+                        bool less = i->op == Op::FLt || i->op == Op::FLe, equal = i->op == Op::FEq || i->op == Op::FNe;
+                        Inst* mk = vec(v, Op::VOp, {get(i->ops[less]), get(i->ops[!less])});
+                        mk->imm = neon_vop(!equal, (i->op == Op::FLt || i->op == Op::FGt ? 2 : 0) | !f32_, neon_fcompare);
+                        put(i, mk);
+                        continue;
+                    }
+                    Inst* r;
+                    if (i->op == Op::Select) {
+                        bool ints = i->ty == Ty::I32, swaps = i->ops[0]->op == Op::FNe;
+                        Inst *x = i->ops[1 + swaps], *y = i->ops[2 - swaps];
+                        r = vec(v, Op::VOp, {ints ? lane(y) : get(y), ints ? lane(x) : get(x), get(i->ops[0])});
+                        r->imm = (f32_ ? 0x4A : 0x4B) | 2 << vop_map_shift | vop_is4;
+                    } else if (i->op == Op::Mul) {
+                        r = vb.make(Op::VOp, Ty::V128, {lane(i->ops[0]), lane(i->ops[1])});
+                        r->imm = x86_vop_pmull(false, false);
+                    } else if (i->op == Op::Neg) {
+                        r = vb.make(Op::Sub, Ty::V128, {lane(ib_.entry_const(Ty::I32, 0)), lane(i->ops[0])});
+                    } else {
+                        bool shift = i->op == Op::Shl || i->op == Op::Shr || i->op == Op::Sar;
+                        r = vb.make(i->op, Ty::V128, {lane(i->ops[0]), shift ? i->ops[1] : lane(i->ops[1])});
+                    }
+                    if (i->ty == Ty::I32) r->mem = Ty::I32;
+                    put(i, r);
                     continue;
                 }
                 if (int_lanes() && i->ty == Ty::I32 && (int_lane_op(i) || i->op == Op::Trunc || i->op == Op::Load)) {
