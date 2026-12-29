@@ -102,7 +102,8 @@ constexpr u32 add = 0x4E208400, sub = 0x6E208400, mul = 0x4E209C00, and_ = 0x4E2
               sshl = 0x4E204400, ushl = 0x6E204400, shl_n = 0x4F005400, sshr_n = 0x4F000400, ushr_n = 0x6F000400,
               sxtl = 0x0F00A400, uxtl = 0x2F00A400, xtn = 0x0E212800, uzp1 = 0x4E001800, saddl = 0x0E200000,
               uaddl = 0x2E200000, ssubl = 0x0E202000, usubl = 0x2E202000, smull = 0x0E20C000, umull = 0x2E20C000,
-              smlal = 0x0E208000, umlal = 0x2E208000, saddlp = 0x4E202800, uaddlp = 0x6E202800, sadalp = 0x4E206800,
+              smlal = 0x0E208000, umlal = 0x2E208000, smlsl = 0x0E20A000, umlsl = 0x2E20A000, sqxtn = 0x0E214800,
+              uqxtn = 0x2E214800, sqxtun = 0x2E212800, saddlp = 0x4E202800, uaddlp = 0x6E202800, sadalp = 0x4E206800,
               saddw = 0x0E201000, uaddw = 0x2E201000, ssubw = 0x0E203000, usubw = 0x2E203000, zip1_d = 0x4EC03800,
               uadalp = 0x6E206800, addv = 0x4E31B800, addp_d = 0x5EF1B800, smaxv = 0x4E30A800, umaxv = 0x6E30A800,
               sminv = 0x4E31A800, uminv = 0x6E31A800, high = 0x40000000;
@@ -354,7 +355,12 @@ class NeonGraph {
         for (const auto& p : nodes_) {
             const VNode* n = p.get();
             if (!n->users || !n->width) continue;
-            sum += registers(n->width) * (n->kind == VKind::Mul ? 2 : 1);
+            bool uns = false;
+            if (n->kind == VKind::Mul && halves(n, &uns)) { // one instruction, that also widens
+                sum += registers(n->width);
+                continue;
+            }
+            if (!multiplied(n)) sum += registers(n->width) * (n->kind == VKind::Mul ? 2 : 1);
             for (const VNode* o : {n->a, n->b, n->c})
                 if (o && o->width && o->width != n->width) sum += registers(max(o->width, n->width));
         }
@@ -427,8 +433,16 @@ class NeonGraph {
                 if (int(made.size()) < regs) made.push_back(vop(insn | Neon::high, p));
             }
         } else {
-            const Vec<Inst*>& x = get(n, w * 2);
-            if (x.size() == 1) made.push_back(vop(sized(Neon::xtn, w), x[0]));
+            u32 insn = 0;
+            VNode* wide = w * 2 == n->width ? clipped_by_narrowing(n, w, &insn) : nullptr;
+            const Vec<Inst*>& x = get(wide ? wide : n, w * 2);
+            if (wide) {
+                insn = sized(insn, w);
+                for (usize k = 0; k < x.size(); k += 2) {
+                    made.push_back(vop(insn, x[k]));
+                    if (k + 1 < x.size()) made.back() = tied(insn | Neon::high, made.back(), x[k + 1]);
+                }
+            } else if (x.size() == 1) made.push_back(vop(sized(Neon::xtn, w), x[0]));
             else for (usize k = 0; k < x.size(); k += 2) made.push_back(vop(sized(Neon::uzp1, w), x[k], x[k + 1]));
         }
         return n->parts[log2_of(w)] = std::move(made);
@@ -523,6 +537,39 @@ class NeonGraph {
         if (op == Op::Sar || a->lo >= 0) return ranged(n, a->lo >> s, a->hi >> s);
         return ranged(n, 0, i64((bits == 64 ? ~u64{0} : 0xFFFFFFFFull) >> s));
     }
+    // The product that a sum or difference takes in with one instruction. Null: none.
+    VNode* multiplied(const VNode* n) const {
+        if (n->kind != VKind::Add && n->kind != VKind::Sub) return nullptr;
+        for (VNode* m : {n->b, n->a}) {
+            bool uns = false;
+            if (m->kind == VKind::Mul && m->users == 1 && m->width == n->width && halves(m, &uns)) return m;
+            if (n->kind == VKind::Sub) break;
+        }
+        return nullptr;
+    }
+    // If n is a value clipped to the range of lanes of w bytes, half as wide as its own: that value, and what clips as it narrows.
+    static VNode* clipped_by_narrowing(const VNode* n, int w, u32* insn) {
+        i64 lo = INT64_MIN, hi = INT64_MAX;
+        const VNode* x = n;
+        for (int k = 0; k < 2 && (x->kind == VKind::Min || x->kind == VKind::Max); ++k) {
+            const bool second = x->b->kind == VKind::Splat && x->b->scalar->is_const();
+            const VNode* bound = second ? x->b : x->a;
+            if (bound->kind != VKind::Splat || !bound->scalar->is_const()) break;
+            i64& to = x->kind == VKind::Min ? hi : lo;
+            if (to != (x->kind == VKind::Min ? INT64_MAX : INT64_MIN)) break;
+            to = bound->lo;
+            x = second ? x->a : x->b;
+        }
+        if (x == n || lo > hi) return nullptr;
+        const i64 top = i64{1} << (8 * w - 1);
+        if (fits_signed(x->lo, x->hi, 2 * w)) {
+            if (lo == -top && hi == top - 1) return *insn = Neon::sqxtn, const_cast<VNode*>(x);
+            if (lo == 0 && hi == 2 * top - 1) return *insn = Neon::sqxtun, const_cast<VNode*>(x);
+        }
+        if (x->lo >= 0 && fits_unsigned(x->lo, x->hi, 2 * w) && lo <= 0 && hi == 2 * top - 1)
+            return *insn = Neon::uqxtn, const_cast<VNode*>(x);
+        return nullptr;
+    }
     // Whether both operands come in lanes of half the width, so that one instruction widens and computes.
     bool halves(const VNode* n, bool* uns) const {
         int h = n->width / 2;
@@ -555,6 +602,14 @@ class NeonGraph {
             }
             return true;
         };
+        if (VNode* m = multiplied(n)) {
+            bool uns = false;
+            halves(m, &uns);
+            const Vec<Inst*>&to = get(m == n->b ? n->a : n->b, w), &x = get(m->a, w / 2), &y = get(m->b, w / 2);
+            const u32 insn = sized(n->kind == VKind::Sub ? (uns ? Neon::umlsl : Neon::smlsl) : uns ? Neon::umlal : Neon::smlal, w / 2);
+            for (usize k = 0; k < usize(regs); ++k) r.push_back(tied(k % 2 ? insn | Neon::high : insn, to[k], x[k / 2], y[k / 2]));
+            return r;
+        }
         switch (n->kind) {
             case VKind::Load: fatal("internal: a vector load that nobody emitted");
             case VKind::Add: widening(Neon::saddl, Neon::uaddl) ? void() : each2(sized(Neon::add, w)); break;
