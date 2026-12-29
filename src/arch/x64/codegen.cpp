@@ -375,6 +375,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         analyze();
         allocate();
         if (opt_) promote_spilled_uses();
+        if (has_musttail(f_)) [[unlikely]] note_musttail(*musttail_of(f_));
         if constexpr (edit_stamps) check_edits(f_, "the code generator");
         ssp_ = wants_canary();
         layout_frame();
@@ -5242,7 +5243,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static inline const ThinVec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
-        if (!opt_ || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
+        if ((!opt_ && !o0_tail(c)) || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -5269,8 +5270,23 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     bool tail_frame_ok(const Inst* c) const {
         const String& name = c->callee->name;
-        if (f_.calls_setjmp || name.find("setjmp") != String::npos || name == "vfork") return false;
+        if (f_.calls_setjmp || IR::returns_twice(name)) return false;
         return !allocas_escape();
+    }
+    [[gnu::noinline]] static bool o0_tail(const Inst* c) { return c->musttail && !o0_dispatch(c); }
+    static bool o0_dispatch(const Inst* c) {
+        return c->callee && c->callee->dispatch_arg >= 0 && c->callee->fnptr_table.empty();
+    }
+    [[gnu::noinline]] void note_musttail(ThinVec<MustTail>& list) {
+        for (const Block* b : f_.blocks)
+            for (const Inst* c : b->insts) {
+                if (c->op != Op::Call || !c->musttail || c->dead || tail_call(c)) continue;
+                const String* name = c->callee ? &c->callee->name : nullptr;
+                missed_tail(list, c, !name ? TailMiss::Other : !opt_ && o0_dispatch(c) ? TailMiss::PointerAtO0
+                    : has_stack_args(c) ? TailMiss::StackArgs
+                    : f_.calls_setjmp || IR::returns_twice(*name) ? TailMiss::Setjmp
+                    : !tail_frame_ok(c) ? TailMiss::LocalAddress : TailMiss::WorkAfter);
+            }
     }
     bool allocas_escape() const {
         if (allocas_escape_ < 0) {
@@ -8558,7 +8574,7 @@ static usize emit_cpu_check(Asm& a, u64 isa, StringView& msg) {
 
 static void emit_relocate(Image& img) {
     const StartFixups need = start_fixups(img.link, *img.mod);
-    const u32 align = image_align(*img.mod);
+    const u32 align = need.image_align();
     if (!need.relocates() && align <= os_info.max_page) return;
     img.link.entry = u32(img.a.pos());
     static_assert(pie_align_message.size() < 90);
@@ -8824,7 +8840,8 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
     for (const Block* b : f.blocks) {
         key_u64(h, u64(b->id) | u64(b->cold) << 32 | u64(b->in_handler) << 33);
         if constexpr (exact)
-            key_u64(h, u64(b->dispatch) | u64(b->hint_cold) << 1 | u64(b->vector_loop) << 2), key_u64(h, b->count);
+            key_u64(h, u64(b->dispatch) | u64(b->hint_cold) << 1 | u64(b->vector_loop) << 2 | u64(b->likely_case) << 3),
+                key_u64(h, b->count);
         key_u64(h, u64(b->rpo) | u64(u32(b->loop_depth)) << 32);
         key_u64(h, b->idom ? u64(b->idom->id) : ~u64{0});
         h.add_u64(b->preds.size());
@@ -8839,7 +8856,8 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
                            | u64(i->align_log) << 40 | std::min<u64>(i->ops.size(), 0xffff) << 48);
             if (i->ops.size() >= 0xffff) key_u64(h, i->ops.size());
             if constexpr (exact)
-                key_u64(h, u64(i->inbounds) | u64(i->unpredictable) << 1 | u64(i->extent) << 2 | u64(i->int_addr) << 3);
+                key_u64(h, u64(i->inbounds) | u64(i->unpredictable) << 1 | u64(i->extent) << 2 | u64(i->int_addr) << 3
+                               | u64(i->call_copy) << 4);
             key_u64(h, u64(u32(i->id)) | u64(i->block ? i->block->id : -1) << 32);
             if (i->op == Op::Call) {
                 if (!i->callee) key_u64(h, ~u64{0});
@@ -9078,8 +9096,9 @@ bool Executable::memo(IR::Function& f, int level) {
     FuncCodeCache* cc = func_code_cache;
     if (level <= 0) cc = nullptr;
     bool disk = fm && !fm->disk.empty(), all = disk || cc;
-    if (!fm || !(fm->image || !fm->record.empty() || all) || opts_.debug || opts_.symbols || (!f.c_runtime && !all) || f.profiled
-        || !f.local_consts.empty() || f.naked_asm || (m_->asm_fixes && m_->asm_fixes->contains(&f)))
+    if (!fm || !(fm->image || !fm->record.empty() || all) || opts_.debug || opts_.symbols
+        || (!f.c_runtime && (!all || has_musttail(f))) || f.profiled || !f.local_consts.empty() || f.naked_asm
+        || (m_->asm_fixes && m_->asm_fixes->contains(&f)))
         return false;
     u64 name = memo_name(f, level);
     if (!all && fm->record.empty() && !std::binary_search(rtmemo_names, rtmemo_names + rtmemo_name_count, name)) return false;
@@ -9238,7 +9257,7 @@ static void memo_done(const Function& f, MemoPending& p, const FuncCode& out) {
 
 static void code_of(Function& f, const Module& m, const CodegenOptions& opts, FuncCode& out) {
     FuncCodeCache* c = func_code_cache;
-    if (!c || opts.debug || (m.asm_fixes && m.asm_fixes->contains(&f)))
+    if (!c || opts.debug || (m.asm_fixes && m.asm_fixes->contains(&f)) || has_musttail(f))
         return generate(&f, m, opts, out);
     CodeRefs refs;
     Hash128 h = code_key(f, m, opts, c->salt, refs);
