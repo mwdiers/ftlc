@@ -804,6 +804,7 @@ class NeonLoops {
         bool exact;
         i64 slack;
         bool uns = false;
+        i64 step = 0; // not 0: an address that moves by this much, a power of two, is tested as an unsigned number
     };
     struct Access {
         Inst* i;
@@ -1024,6 +1025,16 @@ class NeonLoops {
         for (Counter& c : counters_)
             if (c.next == next && c.step == 1) c.tested = how;
     }
+    // p < end or p <= last, where p is the next address: a value that starts anywhere, and moves by a power of two.
+    bool match_end(const Inst* c, i64 left, i64 right) {
+        const bool swapped = !left, last = c->op == Op::Ule || c->op == Op::Uge;
+        const i64 d = left + right;
+        if (c->ops[0]->ty != Ty::I64 || (left && right) || d <= 0 || d > 8 || !std::has_single_bit(u64(d))) return false;
+        if (c->op != (swapped ? (last ? Op::Uge : Op::Ugt) : (last ? Op::Ule : Op::Ult))) return false;
+        Inst *l = c->ops[swapped], *r = c->ops[!swapped];
+        tests_.push_back({r, l, false, last ? d : d - 1, true, d});
+        return true;
+    }
     bool match_test(const Inst* c, int depth = 0) {
         if (inside(c) && depth < 2 && c->op == Op::And && is_compare(c->ops[0]->op) && is_compare(c->ops[1]->op))
             return match_test(c->ops[0], depth + 1) && match_test(c->ops[1], depth + 1);
@@ -1033,6 +1044,7 @@ class NeonLoops {
         Step p, q;
         if (!step_of(c->ops[0], &p) || !step_of(c->ops[1], &q) || p.by || q.by) return false;
         i64 d = p.c - q.c;
+        if (match_end(c, p.c, q.c)) return true;
         if (d != 1 && d != -1) return false;
         Inst *l = c->ops[0], *r = c->ops[1];
         switch (c->op) {
@@ -1049,13 +1061,8 @@ class NeonLoops {
                 return true;
             case Op::Ne: tests_.push_back({d == 1 ? r : l, d == 1 ? l : r, true, 0}); return true;
             case Op::Ult:
-                if (d != 1) return false;
-                if (l->ty == Ty::I64) { // a bound and a start that are also right as signed numbers
-                    const Counter* k = l->op == Op::Add ? counter_of(l->ops[0]) : nullptr;
-                    if (range_of(r).lo < 0 || !k || k->next != l || !k->phi->ops[pre_idx_]->is_const() || k->phi->ops[pre_idx_]->imm < 0)
-                        return false;
-                }
-                tests_.push_back({r, l, false, 0, l->ty == Ty::I32});
+                if (d != 1 || l->ty != Ty::I32) return false;
+                tests_.push_back({r, l, false, 0, true});
                 note_tested(l, 2);
                 return true;
             default: return false;
@@ -1299,7 +1306,7 @@ class NeonLoops {
         for (const Test& t : tests_) {
             i64 l = 0, r = 0;
             if (!first_value(t.left, &l) || !first_value(t.right, &r)) continue;
-            i64 n = max(l - r + t.slack, i64{0}) + 1;
+            i64 n = max(l - r + t.slack, i64{0}) / max(t.step, i64{1}) + 1;
             least = least ? min(least, n) : n;
         }
         return least;
@@ -1470,7 +1477,14 @@ class NeonLoops {
         auto require = [&](Inst* c) { ok = ok ? gb.make(Op::And, Ty::I32, {ok, c}) : c; };
         for (const Test& t : tests_) {
             Inst *l = copy(t.left, first, gb), *r = copy(t.right, first, gb), *n = nullptr;
-            if (t.exact && l->ty == Ty::I32) {
+            if (t.step) {
+                // If the end is so high that adding to it wraps around, it is below the start, or there seem to be fewer
+                // iterations than `least`.
+                if (t.slack) l = gb.make(Op::Add, Ty::I64, {l, k64(t.slack)});
+                n = gb.make(Op::Sub, Ty::I64, {l, r});
+                require(gb.make(Op::Uge, Ty::I32, {l, r}));
+                if (t.step > 1) n = gb.make(Op::Shr, Ty::I64, {n, k64(log2_of(int(t.step)))});
+            } else if (t.exact && l->ty == Ty::I32) {
                 n = gb.make(Op::ZExt, Ty::I64, {gb.make(Op::Sub, Ty::I32, {l, r})});
             } else if (t.uns) {
                 n = gb.make(Op::Sub, Ty::I64, {gb.make(Op::ZExt, Ty::I64, {l}), gb.make(Op::ZExt, Ty::I64, {r})});
@@ -1479,7 +1493,7 @@ class NeonLoops {
                 if (l->ty == Ty::I64 && !t.exact && !(small(l) && small(r))) require(gb.make(Op::Sge, Ty::I32, {l, r}));
                 n = gb.make(Op::Sub, Ty::I64, {wide(l), wide(r)});
             }
-            if (t.slack) n = gb.make(Op::Add, Ty::I64, {n, k64(t.slack)});
+            if (t.slack && !t.step) n = gb.make(Op::Add, Ty::I64, {n, k64(t.slack)});
             require(gb.make(Op::Sge, Ty::I32, {n, k64(least - 1)}));
             count = count ? gb.select(gb.make(Op::Slt, Ty::I32, {n, count}), n, count) : n;
         }
