@@ -290,6 +290,24 @@ static bool known_non_zero(const Inst* v, int depth = 0) {
     return false;
 }
 
+// The bound m of the unsigned value x, lowered by what the comparison c says about x where it has the given result.
+static u64 known_umax_if(const Inst* c, bool holds, const Inst* x, u64 m) {
+    if (!is_int_compare(c->op) || !c->ops[1]->is_const() || (x->ty != Ty::I32 && x->ty != Ty::I64)) return m;
+    const Inst* y = c->ops[0];
+    if ((x->op == Op::SExt || x->op == Op::ZExt) && x->ops[0]->ty == Ty::I32 && y != x) {
+        const u64 low = known_umax_if(c, holds, x->ops[0], min(m, u64{0xFFFFFFFFu}));
+        return x->op == Op::ZExt || low <= u64(INT32_MAX) ? min(m, low) : m;
+    }
+    const u64 all = x->ty == Ty::I64 ? ~u64{0} : 0xFFFFFFFFu, k = u64(c->ops[1]->imm) & all;
+    const Op op = holds ? c->op : inverted_compare(c->op);
+    if (op == Op::Eq && !k && y->op == Op::And && y->ops[0] == x && y->ops[1]->is_const()) return min(m, ~u64(y->ops[1]->imm) & all);
+    if (y != x) return m;
+    const bool positive = m <= all >> 1;
+    if (op == Op::Sgt || op == Op::Sge) return k <= all >> 1 || (op == Op::Sgt && k == all) ? min(m, all >> 1) : m;
+    if (op == Op::Ule || (op == Op::Sle && positive && k <= all >> 1)) return min(m, k);
+    if (k && (op == Op::Ult || (op == Op::Slt && positive && k <= all >> 1))) return min(m, k - 1);
+    return m;
+}
 u64 known_umax(const Inst* v, int depth) {
     u64 all = v->ty == Ty::I64 ? ~u64{0} : v->ty == Ty::I32 ? 0xFFFFFFFFu : v->ty == Ty::I16 ? 0xFFFFu : 0xFFu;
     if (depth > 6) return all;
@@ -297,11 +315,17 @@ u64 known_umax(const Inst* v, int depth) {
     switch (v->op) {
         case Op::Const: return u64(v->imm) & all;
         case Op::ZExt: return known_umax(v->ops[0], depth + 1) & 0xFFFFFFFFu;
+        case Op::SExt: {
+            u64 m = known_umax(v->ops[0], depth + 1);
+            return v->ops[0]->ty == Ty::I32 && m <= u64(INT32_MAX) ? m : all;
+        }
         case Op::ZExt8: return 0xFF;
         case Op::ZExt16: return 0xFFFF;
         case Op::Trunc: return min(known_umax(v->ops[0], depth + 1), all);
         case Op::And: return min(known_umax(v->ops[0], depth + 1), known_umax(v->ops[1], depth + 1));
-        case Op::Select: return max(known_umax(v->ops[1], depth + 1), known_umax(v->ops[2], depth + 1));
+        case Op::Select:
+            return max(known_umax_if(v->ops[0], true, v->ops[1], known_umax(v->ops[1], depth + 1)),
+                       known_umax_if(v->ops[0], false, v->ops[2], known_umax(v->ops[2], depth + 1)));
         case Op::Sar: {
             u64 x = known_umax(v->ops[0], depth + 1);
             return v->ops[1]->is_const() && x <= all >> 1 ? x >> (v->ops[1]->imm & (v->ty == Ty::I32 ? 31 : 63)) : all;
