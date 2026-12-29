@@ -592,6 +592,7 @@ struct Expr {
     bool is_vph() const { return vph() == 1; }
     bool direct_list() const { return kind == ExprKind::InitList && bit_offset == 1; }
     static constexpr u8 reinterpreting = 2;
+    static constexpr u8 musttail_call = 1;
 
   private:
     static Vec<Expr*>* copy_list(const Vec<Expr*>& v);
@@ -668,8 +669,8 @@ struct Func {
     u8 fp_id = 0;
     u8 written_auto = 0;
     u8 default_cmp_fn = 0;
-    u8 default_cmp_ok = 0;
-    u8 lib_nodiscard = 0;
+    u8 default_cmp_ok : 4 = 0, lib_nodiscard : 4 = 0;
+    bool address_used : 1 = false, fp_wide : 1 = false;
     bool may_throw = false, exc_checks = false;
     bool runtime : 1 = false, user_def : 1 = false, c_runtime : 1 = false, hides_rt : 1 = false;
     bool referenced : 1 = false, extern_c : 1 = false, body_errors : 1 = false, own_entry : 1 = false;
@@ -766,7 +767,9 @@ struct Program {
     Vec<Var*> global_aliases;
     Vec<Pair<Func*, Var*>> weak_addrs;
     Vec<Pair<Var*, u32>> section_vars;
-    i64 fn_ids = 0;
+    i64 fn_ids = 0, first_fn_id = 0;
+    Vec<Func*> fn_by_id;
+    UnorderedMap<const Func*, Vec<const Func*>> fn_takers;
     struct WeakInit {
         Var* obj;
         u32 off;
