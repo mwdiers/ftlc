@@ -263,6 +263,7 @@ inline bool implicit_decl_off = false;
 inline bool profiling = false;
 inline int stack_protector = 0;
 inline bool rounding_math = false;
+inline bool fp_contract = false;
 inline bool popcnt_insn = false;
 
 struct DebugEnv {

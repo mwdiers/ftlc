@@ -114,6 +114,7 @@ bool slp_vectorize_int(const Module& m, Function& f);
 bool slp_vectorize_f32x4(const Module& m, Function& f);
 bool merge_constant_stores(Function& f, bool* fresh_loads = nullptr);
 bool narrow_floats(Function& f);
+bool merge_multiply_adds(Function& f);
 bool narrow_float_candidate(const Inst* i);
 bool float_phi_webs(Function& f);
 bool fold_extensions(Function& f);

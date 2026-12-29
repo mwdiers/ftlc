@@ -906,6 +906,9 @@ class Inliner {
     Vec<Inst*> spliced_, spliced_allocas_;
 
     void take_flags(const Function& g) {
+        if (fp_contract && !f_.exact_products)
+            f_.exact_products = g.exact_products
+                || (g.is_runtime && any_inst(g, [](const Inst* i) { return i->op >= Op::FAdd && i->op <= Op::FMul; }));
         f_.calls_vec_alloc |= g.calls_vec_alloc, f_.stack_vectors |= g.stack_vectors;
         f_.may_div |= g.may_div;
         f_.constant_p |= g.constant_p;

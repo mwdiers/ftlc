@@ -520,7 +520,8 @@ struct Function {
     bool in_class = false;
     bool tmpl_inst = false;
     bool always_inline = false;
-    bool raises_isa = false;
+    bool raises_isa : 1 = false;
+    bool exact_products : 1 = false; // has library code, which counts on every product and sum being rounded
     bool byte_loop = false;
     u32 inline_id = ~0u;
     bool o0_vector = false;

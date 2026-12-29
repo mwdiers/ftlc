@@ -92,6 +92,7 @@
 #include "ir/unroll.cpp"
 #include "ir/slp.cpp"
 #include "ir/narrow.cpp"
+#include "ir/multiply_add.cpp"
 #include "ir/storemerge.cpp"
 #include "ir/dse.cpp"
 #include "ir/extend.cpp"

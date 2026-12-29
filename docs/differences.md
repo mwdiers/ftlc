@@ -15,6 +15,7 @@ does not support gives one error (the few noted below throw at run time instead)
   `__has_include` gives 0 for it; on Linux, `__has_include` gives 1 for the kernel and glibc headers the library
   provides (such as `<linux/input.h>`, `<linux/netlink.h>`, `<sys/xattr.h>`).
 - `-f` options are a fixed list: an unknown one is an error. `-ffast-math` has no effect.
+  `-ffp-contract=fast` merges multiplications and additions if all C and C++ files have it; the default is `off`.
 - `-fno-exceptions` and `-fno-rtti` have no effect.
 - Any `-mavx512*` flag enables AVX-512 F, BW, DQ and VL together.
 - Executables load at a fixed address on Linux unless linked with `-pie` (also `-static-pie`, `-Wl,-pie`), which

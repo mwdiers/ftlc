@@ -530,6 +530,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (target_has_x86_vector_ops && (isa_of(m.isa, f) & Avx2)
             && GATED(floats, if_convert(f, vectors_free(m, f), true)))
             simplify_cfg(f), simplify(f), eliminate_dead_code(f);
+        if (fp_contract && target_ops().fma && fma_of(m.isa, f) && merge_multiply_adds(f)) eliminate_dead_code(f);
         if (form_value_tables(m, f)) simplify(f), eliminate_dead_code(f);
         if (duplicate_small_joins(f)) fold_constant_branches(f);
         merge_select_diamonds(f);
@@ -823,6 +824,7 @@ static bool shareable(const Module& m, const Function& f) {
 
 static u64 facts_key(const Function& f) {
     Hasher h;
+    if (f.exact_products) h.add_u64(1);
     auto bytes = [&h](const auto& v) { h.field({reinterpret_cast<const char*>(v.data()), v.size() * sizeof(v[0])}); };
     bytes(f.params), bytes(f.no_capture), bytes(f.restrict_params), bytes(f.deref_params), bytes(f.switch_weights);
     h.add_u64(f.written_params).add_u64(f.asm_impossible_at).add_u64(u64(f.next_id));
