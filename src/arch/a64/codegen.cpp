@@ -2389,13 +2389,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void find_forwarders() {
         usize nb = f_.blocks.size();
         auto empty = [&](Block* b) {
-            if (b->id == 0 || b->insts.size() != 1 || b->insts[0]->op != Op::Br) return false;
+            if (b->id == 0 || b->insts.empty() || b->insts.back()->op != Op::Br) return false;
+            for (const Inst* i : b->insts) {
+                if (i->op != Op::Phi && i != b->insts.back()) return false;
+                if (any_def_slot_ && def_slot_[i->id] != no_loc) return false;
+                if (!seg_at_.empty() && !seg_at_[i->id].empty()) return false;
+            }
             if (wrap_ && (wrap_roots_[b->id] || restore_at_[b->id])) return false;
             if (!pre_loads_.empty() && !pre_loads_[b->id].empty()) return false;
             if (!entry_loads_.empty() && !entry_loads_[b->id].empty()) return false;
             Vec<PMove> moves;
             plan_moves(b, b->succs[0], moves);
-            if (moves_at_entry(b)) split_moves(b->preds[0], b, moves);
+            if (moves_at_entry(b)) plan_moves(b->preds[0], b, moves);
             return moves.empty();
         };
         fwd_.assign(nb, nullptr);
@@ -2540,7 +2545,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     const Inst* last_sub_ = nullptr;
     void leave_flags(const Block* b) { flags_out_[b->id] = a_.flags_kept(flags_.at) ? flags_ : Flags{}; }
     void enter_flags(const Block* b) {
-        flags_ = {}, last_sub_ = nullptr;
+        flags_ = {}, last_sub_ = nullptr, stored_ = nullptr;
         if (b->preds.size() != 1) return;
         const Block* p = b->preds[0];
         while (forwards(p) && p->preds.size() == 1) p = p->preds[0];
@@ -2722,9 +2727,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     Cond condition(Inst* c) {
         if (skip_[c->id] == Fold::Fused) return compare(c);
+        if (c == stored_ && a_.flags_kept(stored_at_)) return stored_cc_;
         a_.ins(cmp_imm(sf_of(c->ty), Rn(c, S0), 0));
         return NE;
     }
+    // The comparison in this block whose result went to a register last. A test of the result can use its flags while they last.
+    const Inst* stored_ = nullptr;
+    Cond stored_cc_ = AL;
+    usize stored_at_ = SIZE_MAX;
     void jump_table(Inst* t) {
         Block* b = t->block;
         Inst* v = t->ops[0];
@@ -3766,6 +3776,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             Cond cc = compare(i);
             u32 d = D(i, S0);
             a_.ins(cset(0, d, cc));
+            stored_ = i, stored_cc_ = cc, stored_at_ = a_.pos();
             return done(i, d);
         }
         switch (i->op) {

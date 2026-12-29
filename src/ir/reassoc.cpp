@@ -145,6 +145,95 @@ bool reaches(const Inst* x, const Inst* target, int& budget, Vec<u32>& seen, u32
     return false;
 }
 
+// rest + x * scale + off
+struct Place {
+    const Inst* rest = nullptr;
+    const Inst* x = nullptr;
+    i64 scale = 1;
+    i64 off = 0;
+};
+// The ways to take an address apart; one, or two for the sum of two values.
+usize places_of(Inst* address, Place (&out)[2]) {
+    AddrForm a = address_form(address);
+    auto indexed = [&](const Inst* rest, const Inst* x) {
+        i64 off = a.off;
+        for (int k = 0; k < 2; ++k) {
+            auto [root, more] = base_offset(x, false);
+            x = root, off += more * a.scale;
+            if (x->op == Op::SExt || x->op == Op::ZExt) x = x->ops[0];
+        }
+        return Place{rest, x, a.scale, off};
+    };
+    if (a.idx) return out[0] = indexed(a.base, a.idx), 1;
+    a.scale = 1;
+    if (a.base->op != Op::Add) return out[0] = {nullptr, a.base, 1, a.off}, 1;
+    out[0] = indexed(a.base->ops[0], a.base->ops[1]);
+    out[1] = indexed(a.base->ops[1], a.base->ops[0]);
+    return 2;
+}
+Ty accessed(const Inst* i) { return i->mem != Ty::None ? i->mem : i->op == Op::Store ? i->ops[1]->ty : i->ty; }
+
+struct Stored {
+    Place at;
+    Ty mem;
+    i32 next; // another store with the same x
+};
+// Whether `load` reads what one of the stores wrote in the round before: `x` came from there as `y + c`, and `y` was the index
+// of the store.
+bool from_previous_round(const Inst* load, const Vec<Stored>& stores, const Vec<i32>& by_x) {
+    Place at[2];
+    for (usize n = places_of(load->ops[0], at), k = 0; k < n; ++k) {
+        const Place& l = at[k];
+        const Block* h = l.x->block;
+        if (l.x->op != Op::Phi || !loop_header(h) || (l.rest && l.rest->block && l.rest->block->rpo >= h->rpo)) continue;
+        for (usize e = 0; e < l.x->ops.size(); ++e) {
+            if (h->preds[e]->rpo < h->rpo) continue;
+            auto [y, c] = base_offset(static_cast<const Inst*>(l.x->ops[e]), false);
+            for (i32 at_x = c != 0 ? by_x[y->id] : -1; at_x >= 0; at_x = stores[at_x].next) {
+                const auto& [p, mem, more] = stores[at_x];
+                if (p.rest == l.rest && p.scale == l.scale && p.off == l.off + c * l.scale && mem == accessed(load)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// How long each value waits for what the previous round of a loop stored, or 0. A loop like `a[i] = f(a[i - 1], ...)` can start on
+// everything else early, so these values come last, however few steps they take within the round.
+bool waits_for_previous_round(Function& f, i32 (*latency)(const Inst*), Vec<i32>& wait) {
+    if (none_of(f.blocks, [](const Block* b) { return loop_header(b); })) return false;
+    Vec<Stored> stores;
+    Scratch<Vec<i32>> by_x;
+    by_x.assign(usize(f.next_id), -1);
+    for (const Block* b : f.blocks)
+        for (const Inst* i : b->insts) {
+            if (i->op != Op::Store) continue;
+            Place at[2];
+            for (usize n = places_of(i->ops[0], at), k = 0; k < n; ++k) {
+                i32& head = by_x[at[k].x->id];
+                stores.push_back({at[k], accessed(i), head});
+                head = i32(stores.size()) - 1;
+            }
+        }
+    if (stores.empty()) return false;
+    wait.assign(usize(f.next_id), 0);
+    bool any = false;
+    for (const Block* b : f.blocks)
+        for (const Inst* i : b->insts) {
+            i32 most = 0;
+            if (i->op != Op::Phi || !loop_header(b))
+                for (const Inst* o : i->ops) most = max(most, wait[o->id]);
+            if (!most && i->op == Op::Load) {
+                if (!from_previous_round(i, stores, by_x)) continue;
+                any = true;
+            } else if (!most) {
+                continue;
+            }
+            wait[i->id] = most + latency(i);
+        }
+    return any;
+}
+
 }
 
 bool reassociate_loop_chains(Function& f, bool self_loops) {
@@ -307,6 +396,8 @@ bool reassociate_by_height(Function& f) {
             default: return 1;
         }
     };
+    Scratch<Vec<i32>> wait;
+    bool waits = waits_for_previous_round(f, latency, wait);
     bool changed = false;
     for (usize bi = first < nb ? first : 0; bi < f.blocks.size(); ++bi) {
         Block* b = f.blocks[bi];
@@ -347,7 +438,11 @@ bool reassociate_by_height(Function& f) {
             }
             if (skip || items.size() < 3) continue;
             stable_sort(items, [](const Item& x, const Item& y) { return x.key < y.key; });
-            {
+            auto waited = [&](const Inst* n) { return waits && usize(n->id) < wait.size() ? wait[n->id] : 0; };
+            i32 waiting = waited(v);
+            if (waiting) {
+                stable_sort(items, [&](const Item& x, const Item& y) { return waited(x.v) < waited(y.v); });
+            } else {
                 usize late = 0;
                 for (usize k = 1; k < items.size(); ++k)
                     if (items[k].height >= items[late].height) late = k;
@@ -358,11 +453,24 @@ bool reassociate_by_height(Function& f) {
             i32 lat = latency(v);
             // The constant is added last, where it may become part of an address, unless the last value waits for it.
             bool early = false;
-            {
+            usize early_at = items.size() - 1;
+            const Inst* next = user[v->id];
+            bool index = next && (next->op == Op::SExt || next->op == Op::ZExt);
+            if (waiting) {
+                while (early_at > 0 && waited(items[early_at - 1].v)) --early_at;
+                early = add && konst && early_at > 0 && v->ty == Ty::I32 && !index;
+                i32 nw = 0;
+                for (usize k = 0; k < items.size(); ++k) {
+                    i32 w = waited(items[k].v);
+                    nw = k > 0 && (nw || w) ? max(nw, w) + lat : w;
+                }
+                if (add && konst && !early) nw += lat;
+                if (nw >= waiting) continue;
+                wait[v->id] = nw;
+            } else {
                 i32 nh = items[0].height, last = items.back().height;
                 for (usize k = 1; k + 1 < items.size(); ++k) nh = max(nh, items[k].height) + lat;
-                const Inst* u = user[v->id];
-                early = add && konst && last > nh && v->ty == Ty::I32 && !(u && (u->op == Op::SExt || u->op == Op::ZExt));
+                early = add && konst && last > nh && v->ty == Ty::I32 && !index;
                 if (early) nh += lat;
                 nh = max(nh, last) + lat;
                 if (add && konst && !early) nh += lat;
@@ -383,8 +491,10 @@ bool reassociate_by_height(Function& f) {
             };
             seq.clear();
             Item x = items[0];
-            for (usize k = 1; k + 1 < items.size(); ++k) x = make(x, items[k]);
-            if (early) x = make(x, {konst, x.key, 0});
+            for (usize k = 1; k < items.size(); ++k) {
+                if (early && k == early_at) x = make(x, {konst, x.key, 0});
+                if (k + 1 < items.size()) x = make(x, items[k]);
+            }
             Item y = items.back();
             for (Inst* n : inner) truncate_operands(n, 0), kill(n);
             if (add && konst && !early) {
