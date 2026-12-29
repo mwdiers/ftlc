@@ -43,6 +43,7 @@ class PathLoads {
         Block* from;
         Block* to;
         Inst* load;
+        bool shared = false;
     };
     enum class End : u8 { Known, Lacking, Open };
 
@@ -155,7 +156,7 @@ class PathLoads {
             if (region_.size() > (known_ends ? max_blocks : max_unknown) || lacking > max_loads) return false;
         }
         if (!known_ends) return false;
-        if (lacking && !reached_from_all(b)) return false;
+        if (lacking && !reached_from_all(b, l, where)) return false;
         Vec<Edge> fresh;
         if (lacking && !place_loads(b, l, fresh)) return false;
 
@@ -193,19 +194,37 @@ class PathLoads {
         drop_single_valued(phis, l);
         for (Seen& s : region_)
             if (s.in && !s.in->dead) s.b->insert_at(0, s.in);
-        for (Edge& e : fresh) edges_.push_back(e);
+        for (Edge& e : fresh)
+            if (!e.shared) edges_.push_back(e);
         kill(l);
         return true;
     }
 
-    // Whether every path from a place that gets a load goes on to the load it replaces.
-    bool reached_from_all(const Block* b) {
+    // Whether `n`, or every block after it, loads the location before anything could stop or change it.
+    bool loads_too(const Block* n, const Inst* l, BaseOffset<Inst> at, int depth = 0) const {
+        if (at.base->block == n) return false;
+        usize id = usize(n->id);
+        for (u32 k = first_[id]; k < first_[id + 1]; ++k) {
+            bool ended;
+            Inst* v = value_after(mem_[k], l, at, ended);
+            if (ended) return v && mem_[k]->op == Op::Load;
+        }
+        if (depth == 2 || n->succs.empty()) return false;
+        for (const Block* s : n->succs)
+            if (!loads_too(s, l, at, depth + 1)) return false;
+        return true;
+    }
+
+    // Whether every path from a place that gets a load goes on to the load it replaces, or to another one of the
+    // same location.
+    bool reached_from_all(const Block* b, const Inst* l, BaseOffset<Inst> at_l) {
         for (bool again = true; again;) {
             again = false;
             for (Seen& s : region_) {
                 if (s.b == b || !s.reaches || s.end != End::Open) continue;
                 for (const Block* n : s.b->succs)
-                    if (!known(n) || (n != b && (at(n).end != End::Open || !at(n).reaches))) s.reaches = false;
+                    if (n != b && (!known(n) || at(n).end != End::Open || !at(n).reaches) && !loads_too(n, l, at_l))
+                        s.reaches = false;
                 again |= !s.reaches;
             }
         }
@@ -228,6 +247,14 @@ class PathLoads {
         }
         if (fresh.size() > 3) return false;
         for (Edge& e : fresh) {
+            const Edge* same = find_if(edges_, [&](const Edge& o) {
+                return o.from == e.from && o.to == e.to && o.load->ty == l->ty && o.load->mem_signed == l->mem_signed
+                    && alike(o.load, l, base_offset(l->ops[0]));
+            });
+            if (same != edges_.end()) {
+                e.load = same->load, e.shared = true;
+                continue;
+            }
             e.load = f_.new_inst(Op::Load, l->ty);
             e.load->mem = l->mem, e.load->mem_signed = l->mem_signed;
             e.load->tbaa = l->tbaa, e.load->boolean = l->boolean;
