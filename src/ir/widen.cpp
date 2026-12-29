@@ -14,7 +14,7 @@ class Widener {
     bool run() {
         Vec<Inst*> sexts, cmps;
         for (Inst* i : insts_of(f_)) {
-            if (i->op == Op::SExt && i->ty == Ty::I64 && i->ops[0]->ty == Ty::I32 && widenable(i->ops[0])
+            if (i->op == Op::SExt && i->ty == Ty::I64 && i->ops[0]->ty == Ty::I32 && widenable(i->ops[0]) && i->ops[0]->op != Op::Neg
                 && !(i->ops[0]->op != Op::Phi && on_product_recurrence(i->ops[0], 8)))
                 sexts.push_back(i);
             if (sext_exact_compare(i->op) && i->ops[0]->ty == Ty::I32) cmps.push_back(i);
@@ -267,7 +267,7 @@ class Widener {
     }
     static bool widenable(const Inst* v) {
         return v->ty == Ty::I32
-            && (v->op == Op::Phi || ((v->op == Op::Add || v->op == Op::Sub || v->op == Op::Mul) && v->nsw)
+            && (v->op == Op::Phi || ((v->op == Op::Add || v->op == Op::Sub || v->op == Op::Mul || v->op == Op::Neg) && v->nsw)
                 || (v->op == Op::Sar && v->ops[1]->is_const()));
     }
     static bool reads_low_half(const Inst* u, const Inst* v) {
@@ -373,12 +373,12 @@ class Widener {
     static bool reaches(const Inst* v, const Inst* phi, int depth) {
         if (v == phi) return true;
         if (v->op == Op::Phi || !(widenable(v) || scales(v)) || depth == 0) return false;
-        return reaches(v->ops[0], phi, depth - 1) || reaches(v->ops[1], phi, depth - 1);
+        return any_of(v->ops, [&](const Inst* o) { return reaches(o, phi, depth - 1); });
     }
     static bool product_feeds(const Inst* v, const Inst* phi, int depth) {
         if (v->op == Op::Phi || !(widenable(v) || scales(v)) || depth == 0) return false;
         if (scales(v)) return reaches(v, phi, 8);
-        return product_feeds(v->ops[0], phi, depth - 1) || product_feeds(v->ops[1], phi, depth - 1);
+        return any_of(v->ops, [&](const Inst* o) { return product_feeds(o, phi, depth - 1); });
     }
     Vec<u8> product_;
     bool product_recurrence(const Inst* phi) {
@@ -393,7 +393,7 @@ class Widener {
         if (usize(v->id) >= n0_) return false;
         if (v->op == Op::Phi) return v->ty == Ty::I32 && product_recurrence(v);
         if (!(widenable(v) || scales(v)) || depth == 0) return false;
-        return on_product_recurrence(v->ops[0], depth - 1) || on_product_recurrence(v->ops[1], depth - 1);
+        return any_of(v->ops, [&](const Inst* o) { return on_product_recurrence(o, depth - 1); });
     }
 
     void place(Inst* anchor, Inst* n) {
@@ -426,6 +426,12 @@ class Widener {
             Inst* a = wide(v->ops[0]);
             w = f_.new_inst(Op::Sar, Ty::I64);
             set_operands(w, {a, v->ops[1]});
+            place(v, w);
+            twinned_.push_back(v);
+        } else if (widenable(v) && v->op == Op::Neg) {
+            Inst* a = wide(v->ops[0]);
+            w = f_.new_inst(Op::Neg, Ty::I64);
+            set_operands(w, {a});
             place(v, w);
             twinned_.push_back(v);
         } else if (widenable(v) && v->op != Op::Phi) {

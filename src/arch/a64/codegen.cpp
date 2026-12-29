@@ -2118,7 +2118,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     const Inst* last_sub_ = nullptr;
     void leave_flags(const Block* b) { flags_out_[b->id] = a_.flags_kept(flags_.at) ? flags_ : Flags{}; }
     void enter_flags(const Block* b) {
-        flags_ = {}, last_sub_ = nullptr;
+        flags_ = {}, last_sub_ = nullptr, stored_ = nullptr;
         if (b->preds.size() != 1) return;
         const Block* p = b->preds[0];
         while (forwards(p) && p->preds.size() == 1) p = p->preds[0];
@@ -2300,9 +2300,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     Cond condition(Inst* c) {
         if (skip_[c->id] == Fold::Fused) return compare(c);
+        if (c == stored_ && a_.flags_kept(stored_at_)) return stored_cc_;
         a_.ins(cmp_imm(sf_of(c->ty), Rn(c, S0), 0));
         return NE;
     }
+    // The comparison in this block whose result went to a register last. A test of the result can use its flags while they last.
+    const Inst* stored_ = nullptr;
+    Cond stored_cc_ = AL;
+    usize stored_at_ = SIZE_MAX;
     void jump_table(Inst* t) {
         Block* b = t->block;
         Inst* v = t->ops[0];
@@ -3295,6 +3300,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             Cond cc = compare(i);
             u32 d = D(i, S0);
             a_.ins(cset(0, d, cc));
+            stored_ = i, stored_cc_ = cc, stored_at_ = a_.pos();
             return done(i, d);
         }
         switch (i->op) {
