@@ -1339,6 +1339,12 @@ Expr* Parser::vector_from_list(Expr* v, Expr* list) {
         Vec<Expr*> args = list->args();
         return vector_init_at([&] { return v; }, v->ty, args, nullptr, list->loc);
     }
+    if (cxx() && !reassign && list->args().size() >= 2 && list->args()[0]->kind != ExprKind::InitList)
+        if (const Type* tag = Types::unqual(unref(list->args()[0]->ty));
+            tag->is_struct() && tag->sd && !tag->sd->user_class && interner().name(tag->sd->name) == "from_range_t") {
+            Vec<Expr*> args = list->args();
+            return vector_init_at([&] { return v; }, v->ty, args, nullptr, list->loc);
+        }
     if (cxx() && !reassign && !list->args().empty())
         if (Expr* al = list->args().back(); al->kind != ExprKind::InitList
             && lib_tmpl(Types::unqual(unref(al->ty)), "allocator")
@@ -1957,7 +1963,8 @@ Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc l
         return comma(comma(set, push), last_elem(pv));
     }
     if (name == "push_back") {
-        Expr* x = as_const_source(arg_at(args, 0));
+        Expr* x = arg_at(args, 0);
+        if (same_type(Types::unqual(et), Types::unqual(unref(x->ty)))) x = as_const_source(x);
         if (Expr* e = cxx() && x->kind == ExprKind::InitList ? list_ref_elem(ref(et), x) : nullptr)
             x = e;
         if (cxx() && et->is_class() && has_user_ctor(et)
