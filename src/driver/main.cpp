@@ -2213,10 +2213,10 @@ void link_summary(const Ftl::Program& prog, bool cxx, Unit& u) {
         if (!cxx || f->c_linkage || f->extern_c || n == "main") add(names, n);
         else add(names, Ftl::Types::signature(f));
     }
-    for (const String& n : prog.asm_defs) add(u.defs, n);
-    for (const String& n : prog.asm_undefs) add(u.undefs, n);
     for (const Ftl::Var* g : prog.globals)
         if (!g->weak_undef && (!g->undefined || g->referenced)) add(g->undefined ? u.undefs : u.defs, Ftl::interner().name(g->name));
+    for (u32 n : prog.asm_defs) add(u.defs, Ftl::interner().name(n));
+    for (u32 n : prog.asm_undefs) add(u.undefs, Ftl::interner().name(n));
     u.summarized = true;
 }
 
