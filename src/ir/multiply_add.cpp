@@ -24,9 +24,15 @@ bool merge_multiply_adds(Function& f) {
     for (const Inst* i : insts_of(f))
         for (const Inst* o : i->ops) ++uses[o];
     // s += a * b in a loop: additions take fewer cycles than merged ones, and each waits for the one before.
-    auto carried = [](const Inst* c, const Block* b) {
-        while ((c->op == Op::FAdd || c->op == Op::FSub) && c->block == b) c = c->ops[0];
-        return c->op == Op::Phi && c->block == b;
+    auto carried = [](const Inst* c, const Inst* i) {
+        auto sum = [&](const Inst* x) { return (x->op == Op::FAdd || x->op == Op::FSub) && x->block == i->block; };
+        while (sum(c)) c = c->ops[0];
+        if (c->op != Op::Phi || c->block != i->block) return false;
+        for (const Inst* next : c->ops) {
+            while (next != i && sum(next)) next = next->ops[0];
+            if (next == i) return true;
+        }
+        return false;
     };
     bool any = false;
     for (Block* b : f.blocks)
@@ -42,7 +48,7 @@ bool merge_multiply_adds(Function& f) {
             int side = first && product(i->ops[0]) ? 0 : product(i->ops[1]) ? 1 : -1;
             if (side < 0) continue;
             Inst *m = i->ops[side], *a = m->ops[0], *x = m->ops[1], *c = i->ops[1 - side];
-            if (carried(c, b)) continue;
+            if (carried(c, i)) continue;
             usize before = b->insts.size();
             auto ib = IRBuilder(f).at_index(b, k);
             auto negated = [&](Inst* v) {
