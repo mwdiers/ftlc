@@ -51,6 +51,7 @@ bool unswitch_loops(Function& f);
 bool split_loop_states(Function& f);
 bool address_by_counters(Function& f);
 bool promote_loop_loads(Function& f, bool reuse_only = false);
+bool reuse_values_over_paths(Function& f);
 bool promote_vector_buffers(Function& f);
 bool promote_loop_memory(const Module& m, Function& f, bool early = false);
 bool merge_duplicate_phis(Function& f);
