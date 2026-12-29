@@ -1342,7 +1342,6 @@ Stmt* Parser::asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOpe
 
 void Parser::define_asm_functions() {
     for (; asm_resolved_ < asm_files_.size(); ++asm_resolved_) resolve_asm_symbols(asm_files_[asm_resolved_]);
-    for (const auto& [sym, at] : asm_funcs_) prog_.asm_defs.push_back(String(interner().name(sym)));
     UnorderedMap<const Func*, u32> symbol_of;
     for (const auto& [sym, f] : asm_symbol_funcs_)
         if (sym != f->name && asm_funcs_.contains(sym)) symbol_of.emplace(f, sym);
@@ -1630,8 +1629,8 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
                  || (c_name && in_library(name.substr(1)) && find_symbol(name.substr(1), t))) {}
         else if (parse_setup.main_optional) {
             t.missing = true;
-            prog_.asm_undefs.push_back(name);
-            if (c_name) prog_.asm_undefs.push_back(name.substr(1));
+            prog_.asm_undefs.push_back(interner().intern(name));
+            if (c_name) prog_.asm_undefs.push_back(interner().intern(name.substr(1)));
         } else fatal(where, "assembly: '{}' is not defined: include its header in one of the C files", name);
         if (t.var && t.var->undefined && !t.var->has_init && !t.var->weak_undef && !parse_setup.main_optional)
             fatal(where, "assembly: '{}' is declared but never defined", name);
@@ -2631,8 +2630,8 @@ Stmt* Parser::local_decl() {
             if (!g) {
                 usize known = prog_.globals.size();
                 g = outer_var(gname, gname != name ? 0u : cur_ns_, ty, ds.is_tls, cst, dloc, false, gname == name);
-                if (prog_.globals.size() > known && !in_runtime())
-                    (attrs_in(spec_from, pos_).fn & FnAttr::Weak || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
+                if (prog_.globals.size() > known && !in_runtime() && !(fn_ && fn_->declared_inline))
+                    (attrs_in(ds.from, pos_).fn & FnAttr::Weak || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
             }
             {
                 Type *a = Types::unqual(g->ty), *b = Types::unqual(ty);
@@ -3696,7 +3695,7 @@ bool Parser::starts_decl() {
             return false;
         if (cxx() && cur_class_ && k == 0) {
             u32 off;
-            if (find_field(cur_class_, peek(k).sym, &off)) return false;
+            if (find_field(cur_class_, peek(k).sym, &off) && !block_type_in_method(lookup(peek(k).sym))) return false;
         }
         ++k;
         if (peek(k).kind == Tok::Lt) {
@@ -3811,14 +3810,17 @@ bool Parser::starts_decl() {
     }
     if (peek(k).kind == Tok::LParen) {
         usize m = k + 1 + (peek(k + 1).kind == Tok::ColonColon);
-        while (peek(m).kind == Tok::Ident && peek(m + 1).kind == Tok::ColonColon) m += 2;
+        while (peek(m).kind == Tok::Ident) {
+            usize j = m + 1;
+            if (peek(j).kind == Tok::Lt && cxx()) {
+                ++j;
+                for (int d = 1; d > 0 && peek(j).kind != Tok::Eof && peek(j).kind != Tok::Semi && peek(j).kind != Tok::LBrace; ++j)
+                    d += peek(j).kind == Tok::Lt ? 1 : peek(j).kind == Tok::Gt ? -1 : peek(j).kind == Tok::Shr ? -2 : 0;
+            }
+            if (peek(j).kind != Tok::ColonColon) break;
+            m = j + 1;
+        }
         if (m > k + 2 && peek(m - 1).kind == Tok::ColonColon && peek(m).kind == Tok::Star) return true;
-    }
-    if (peek(k).kind == Tok::LParen && peek(k + 1).kind == Tok::Ident && peek(k + 2).kind == Tok::Lt && cxx()) {
-        usize j = k + 3;
-        for (int d = 1; d > 0 && peek(j).kind != Tok::Eof && peek(j).kind != Tok::Semi && peek(j).kind != Tok::LBrace; ++j)
-            d += peek(j).kind == Tok::Lt ? 1 : peek(j).kind == Tok::Gt ? -1 : peek(j).kind == Tok::Shr ? -2 : 0;
-        if (peek(j).kind == Tok::ColonColon && peek(j + 1).kind == Tok::Star) return true;
     }
     if (peek(k).kind == Tok::LParen && cxx() && is_ident(S_decltype, k + 1) && peek(k + 2).kind == Tok::LParen) {
         usize j = closer(pos_ + k + 2) + 1;
@@ -4110,7 +4112,7 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
                     if ((ms.kind == MoveSource::Local && ms.v->ty->kind != TypeKind::Array
                          && !(ms.v->ty->cv & Type::cv_volatile))
                         || (ms.kind == MoveSource::Param && ms.v->ty->base->is_struct()) || ms.kind == MoveSource::RRef)
-                        e->xvalue = true;
+                        e = as_xvalue(e);
                     Vec<Expr*> one{e};
                     conv_ctx_ = {ConvCtx::Return, e, e_from, pos_ - 1, {}};
                     Expr* c = construct(rt, slot, one, loc, in_runtime() ? InitKind::Direct : InitKind::Copy);
