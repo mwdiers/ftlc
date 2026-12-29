@@ -102,7 +102,8 @@ constexpr u32 add = 0x4E208400, sub = 0x6E208400, mul = 0x4E209C00, and_ = 0x4E2
               sshl = 0x4E204400, ushl = 0x6E204400, shl_n = 0x4F005400, sshr_n = 0x4F000400, ushr_n = 0x6F000400,
               sxtl = 0x0F00A400, uxtl = 0x2F00A400, xtn = 0x0E212800, uzp1 = 0x4E001800, saddl = 0x0E200000,
               uaddl = 0x2E200000, ssubl = 0x0E202000, usubl = 0x2E202000, smull = 0x0E20C000, umull = 0x2E20C000,
-              smlal = 0x0E208000, umlal = 0x2E208000, saddlp = 0x4E202800, uaddlp = 0x6E202800, sadalp = 0x4E206800,
+              smlal = 0x0E208000, umlal = 0x2E208000, smlsl = 0x0E20A000, umlsl = 0x2E20A000, sqxtn = 0x0E214800,
+              uqxtn = 0x2E214800, sqxtun = 0x2E212800, saddlp = 0x4E202800, uaddlp = 0x6E202800, sadalp = 0x4E206800,
               saddw = 0x0E201000, uaddw = 0x2E201000, ssubw = 0x0E203000, usubw = 0x2E203000, zip1_d = 0x4EC03800,
               uadalp = 0x6E206800, addv = 0x4E31B800, addp_d = 0x5EF1B800, smaxv = 0x4E30A800, umaxv = 0x6E30A800,
               sminv = 0x4E31A800, uminv = 0x6E31A800, high = 0x40000000;
@@ -354,7 +355,12 @@ class NeonGraph {
         for (const auto& p : nodes_) {
             const VNode* n = p.get();
             if (!n->users || !n->width) continue;
-            sum += registers(n->width) * (n->kind == VKind::Mul ? 2 : 1);
+            bool uns = false;
+            if (n->kind == VKind::Mul && halves(n, &uns)) { // one instruction, that also widens
+                sum += registers(n->width);
+                continue;
+            }
+            if (!multiplied(n)) sum += registers(n->width) * (n->kind == VKind::Mul ? 2 : 1);
             for (const VNode* o : {n->a, n->b, n->c})
                 if (o && o->width && o->width != n->width) sum += registers(max(o->width, n->width));
         }
@@ -427,8 +433,16 @@ class NeonGraph {
                 if (int(made.size()) < regs) made.push_back(vop(insn | Neon::high, p));
             }
         } else {
-            const Vec<Inst*>& x = get(n, w * 2);
-            if (x.size() == 1) made.push_back(vop(sized(Neon::xtn, w), x[0]));
+            u32 insn = 0;
+            VNode* wide = w * 2 == n->width ? clipped_by_narrowing(n, w, &insn) : nullptr;
+            const Vec<Inst*>& x = get(wide ? wide : n, w * 2);
+            if (wide) {
+                insn = sized(insn, w);
+                for (usize k = 0; k < x.size(); k += 2) {
+                    made.push_back(vop(insn, x[k]));
+                    if (k + 1 < x.size()) made.back() = tied(insn | Neon::high, made.back(), x[k + 1]);
+                }
+            } else if (x.size() == 1) made.push_back(vop(sized(Neon::xtn, w), x[0]));
             else for (usize k = 0; k < x.size(); k += 2) made.push_back(vop(sized(Neon::uzp1, w), x[k], x[k + 1]));
         }
         return n->parts[log2_of(w)] = std::move(made);
@@ -523,6 +537,39 @@ class NeonGraph {
         if (op == Op::Sar || a->lo >= 0) return ranged(n, a->lo >> s, a->hi >> s);
         return ranged(n, 0, i64((bits == 64 ? ~u64{0} : 0xFFFFFFFFull) >> s));
     }
+    // The product that a sum or difference takes in with one instruction. Null: none.
+    VNode* multiplied(const VNode* n) const {
+        if (n->kind != VKind::Add && n->kind != VKind::Sub) return nullptr;
+        for (VNode* m : {n->b, n->a}) {
+            bool uns = false;
+            if (m->kind == VKind::Mul && m->users == 1 && m->width == n->width && halves(m, &uns)) return m;
+            if (n->kind == VKind::Sub) break;
+        }
+        return nullptr;
+    }
+    // If n is a value clipped to the range of lanes of w bytes, half as wide as its own: that value, and what clips as it narrows.
+    static VNode* clipped_by_narrowing(const VNode* n, int w, u32* insn) {
+        i64 lo = INT64_MIN, hi = INT64_MAX;
+        const VNode* x = n;
+        for (int k = 0; k < 2 && (x->kind == VKind::Min || x->kind == VKind::Max); ++k) {
+            const bool second = x->b->kind == VKind::Splat && x->b->scalar->is_const();
+            const VNode* bound = second ? x->b : x->a;
+            if (bound->kind != VKind::Splat || !bound->scalar->is_const()) break;
+            i64& to = x->kind == VKind::Min ? hi : lo;
+            if (to != (x->kind == VKind::Min ? INT64_MAX : INT64_MIN)) break;
+            to = bound->lo;
+            x = second ? x->a : x->b;
+        }
+        if (x == n || lo > hi) return nullptr;
+        const i64 top = i64{1} << (8 * w - 1);
+        if (fits_signed(x->lo, x->hi, 2 * w)) {
+            if (lo == -top && hi == top - 1) return *insn = Neon::sqxtn, const_cast<VNode*>(x);
+            if (lo == 0 && hi == 2 * top - 1) return *insn = Neon::sqxtun, const_cast<VNode*>(x);
+        }
+        if (x->lo >= 0 && fits_unsigned(x->lo, x->hi, 2 * w) && lo <= 0 && hi == 2 * top - 1)
+            return *insn = Neon::uqxtn, const_cast<VNode*>(x);
+        return nullptr;
+    }
     // Whether both operands come in lanes of half the width, so that one instruction widens and computes.
     bool halves(const VNode* n, bool* uns) const {
         int h = n->width / 2;
@@ -555,6 +602,14 @@ class NeonGraph {
             }
             return true;
         };
+        if (VNode* m = multiplied(n)) {
+            bool uns = false;
+            halves(m, &uns);
+            const Vec<Inst*>&to = get(m == n->b ? n->a : n->b, w), &x = get(m->a, w / 2), &y = get(m->b, w / 2);
+            const u32 insn = sized(n->kind == VKind::Sub ? (uns ? Neon::umlsl : Neon::smlsl) : uns ? Neon::umlal : Neon::smlal, w / 2);
+            for (usize k = 0; k < usize(regs); ++k) r.push_back(tied(k % 2 ? insn | Neon::high : insn, to[k], x[k / 2], y[k / 2]));
+            return r;
+        }
         switch (n->kind) {
             case VKind::Load: fatal("internal: a vector load that nobody emitted");
             case VKind::Add: widening(Neon::saddl, Neon::uaddl) ? void() : each2(sized(Neon::add, w)); break;
@@ -804,12 +859,15 @@ class NeonLoops {
         bool exact;
         i64 slack;
         bool uns = false;
-        i64 step = 0; // not 0: an address that moves by this much, a power of two, is tested as an unsigned number
+        i64 step = 0; // not 0: what is tested moves by this much, a power of two; an address if it is unsigned and 64 bits wide
+        bool wraps = false; // it may pass the end of its type in the last step
     };
     struct Access {
         Inst* i;
         VNode* node;
         VNode* value;
+        int part = 0; // of a store: which one of the unroll_ neighbours it is
+        int group = -1;
     };
     struct Step {
         i64 c = 0;
@@ -830,12 +888,15 @@ class NeonLoops {
     Vec<Access> accesses_;
     Vec<Stride> strides_;
     mutable Vec<Wrap> wraps_;
+    Vec<Pair<Inst*, Inst*>> fixed_; // a load from the same address in every iteration, and its copy before the loop
     Vec<Pair<Inst*, Inst*>> live_out_; // a value used after the loop; filled in with what the vector loop leaves
     Optional<NeonGraph> g_;
     Vec<Pair<const Inst*, VNode*>> values_;
     Vec<Inst*> links_; // instructions of results_
     int lanes_ = 0;
-    i64 rest_ = 0; // at most so many iterations are left after the vector loop
+    i64 rest_ = 0; // at most so many lanes are left after the vector loop
+    int unroll_ = 1; // so many lanes are one iteration, see match_unrolled
+    i64 iterations(i64 lanes) const { return lanes / unroll_; }
 
     bool inside(const Inst* i) const { return contains(blocks_, i->block); }
 
@@ -1029,10 +1090,22 @@ class NeonLoops {
     bool match_end(const Inst* c, i64 left, i64 right) {
         const bool swapped = !left, last = c->op == Op::Ule || c->op == Op::Uge;
         const i64 d = left + right;
-        if (c->ops[0]->ty != Ty::I64 || (left && right) || d <= 0 || d > 8 || !std::has_single_bit(u64(d))) return false;
+        if (c->ops[0]->ty != Ty::I64 || (left && right) || d <= 0 || d > 64 || !std::has_single_bit(u64(d))) return false;
         if (c->op != (swapped ? (last ? Op::Uge : Op::Ugt) : (last ? Op::Ule : Op::Ult))) return false;
         Inst *l = c->ops[swapped], *r = c->ops[!swapped];
         tests_.push_back({r, l, false, last ? d : d - 1, true, d});
+        return true;
+    }
+    // The same for numbers, in either direction: i < n after i += 2, or n > 0 after n -= 4.
+    bool match_stride(const Inst* c, i64 left, i64 right) {
+        const bool swapped = !left, last = c->op == Op::Sle || c->op == Op::Sge || c->op == Op::Ule || c->op == Op::Uge;
+        const i64 step = left + right, d = step < 0 ? -step : step;
+        if ((left && right) || d < 2 || d > 8 || !std::has_single_bit(u64(d))) return false;
+        const Op op = swapped ? mirrored_compare(c->op) : c->op;
+        const bool uns = op == Op::Ult || op == Op::Ule;
+        if (step < 0 ? op != Op::Sgt && op != Op::Sge : op != Op::Slt && op != Op::Sle && !(uns && c->ops[0]->ty == Ty::I32)) return false;
+        Inst *moves = c->ops[swapped], *end = c->ops[!swapped];
+        tests_.push_back({step < 0 ? moves : end, step < 0 ? end : moves, false, last ? d : d - 1, uns, d, uns || !moves->nsw});
         return true;
     }
     bool match_test(const Inst* c, int depth = 0) {
@@ -1044,7 +1117,7 @@ class NeonLoops {
         Step p, q;
         if (!step_of(c->ops[0], &p) || !step_of(c->ops[1], &q) || p.by || q.by) return false;
         i64 d = p.c - q.c;
-        if (match_end(c, p.c, q.c)) return true;
+        if (match_end(c, p.c, q.c) || match_stride(c, p.c, q.c)) return true;
         if (d != 1 && d != -1) return false;
         Inst *l = c->ops[0], *r = c->ops[1];
         switch (c->op) {
@@ -1084,10 +1157,12 @@ class NeonLoops {
         if (x->op == Op::Load) {
             for (Access& a : accesses_)
                 if (a.i == x) return a.node;
+            for (auto& [l, before] : fixed_)
+                if (l == x) return g_->splat(before ? before : x);
             return nullptr;
         }
         if (Step s; step_of(x, &s)) {
-            if (s.by) return nullptr;
+            if (s.by || (s.c && unroll_ > 1)) return nullptr;
             VNode* n = g_->node(VKind::Ramp, x->ty);
             n->scalar = x, n->imm = s.c;
             Interval r = all_of(x->ty);
@@ -1184,13 +1259,106 @@ class NeonLoops {
     };
     Vec<Pending> pending_;
 
+    // Unrolled code: each iteration stores unroll_ neighbours, all computed in the same way from what lies as many elements
+    // further on. Then every one of them is a lane, and the values of the first stand for all.
+    bool match_unrolled() {
+        if (blocks_.size() != 1 || !results_.empty() || !strides_.empty()) return false;
+        int groups = 0;
+        for (Access& a : accesses_) {
+            if (a.i->op != Op::Store || a.group >= 0) continue;
+            Sum p;
+            add_terms(a.i->ops[0], 1, &p);
+            const i64 size = i64(ty_size(a.i->mem));
+            Vec<Access*> parts;
+            Vec<i64> at;
+            for (Access& o : accesses_) {
+                Sum q;
+                if (o.i->op == Op::Store && o.i->mem == a.i->mem) add_terms(o.i->ops[0], 1, &q);
+                if (q.terms.empty() || !(p == q)) continue;
+                if (o.i->tbaa != a.i->tbaa) return false;
+                parts.push_back(&o), at.push_back(q.c);
+            }
+            if (int(parts.size()) != unroll_) return false;
+            const i64 low = *std::ranges::min_element(at);
+            Vec<Access*> sorted(parts.size(), nullptr);
+            for (usize k = 0; k < parts.size(); ++k) {
+                const i64 n = (at[k] - low) / size;
+                if ((at[k] - low) % size || n >= unroll_ || sorted[usize(n)]) return false;
+                sorted[usize(n)] = parts[k];
+                parts[k]->part = int(n), parts[k]->group = groups;
+            }
+            ++groups;
+            budget_ = 2000;
+            for (int k = 1; k < unroll_; ++k) {
+                same_.clear();
+                if (!shifted(sorted[0]->i->ops[1], sorted[usize(k)]->i->ops[1], k)) return false;
+            }
+        }
+        return groups > 0;
+    }
+    int budget_ = 0;
+    Vec<Pair<const Inst*, const Inst*>> same_; // pairs known to be right
+    // Whether y is computed as x is, from what lies k elements further on.
+    bool shifted(const Inst* x, const Inst* y, int k, int depth = 0) {
+        if (--budget_ < 0 || depth > 40 || x->ty != y->ty) return false;
+        if (x->is_const() || y->is_const()) return x->is_const() && y->is_const() && const_imm(x->ty, x->imm) == const_imm(y->ty, y->imm);
+        if (!inside(x) || !inside(y)) return x == y;
+        if (contains(same_, Pair<const Inst*, const Inst*>{x, y})) return true;
+        // an int that is loaded and then extended is one that is loaded as a long
+        auto load_of = [](const Inst* i) {
+            if ((i->op == Op::SExt || i->op == Op::ZExt) && i->ops[0]->op == Op::Load && i->ops[0]->mem == Ty::I32)
+                return Pair<const Inst*, bool>{i->ops[0], i->op == Op::SExt};
+            return Pair<const Inst*, bool>{i->op == Op::Load ? i : nullptr, i->mem_signed};
+        };
+        bool ok = false;
+        const auto [l, l_sign] = load_of(x);
+        const auto [m, m_sign] = load_of(y);
+        if (l || m) {
+            if (!l || !m || l->mem != m->mem || l->tbaa != m->tbaa || (l->mem != x->ty && l_sign != m_sign)) return false;
+            const bool stays = is_fixed(l);
+            if (stays != is_fixed(m)) return false;
+            Sum p, q;
+            add_terms(l->ops[0], 1, &p), add_terms(m->ops[0], 1, &q);
+            ok = p == q && q.c - p.c == (stays ? 0 : k * i64(ty_size(l->mem)));
+        } else if (x->op != y->op || x->op == Op::Phi || x->ops.size() != y->ops.size() || x->imm != y->imm) {
+            return false;
+        } else if (x->op == Op::Add) { // the terms in any order
+            Vec<const Inst*> a, b;
+            if (!terms_of(x, a) || !terms_of(y, b) || a.size() != b.size()) return false;
+            ok = true;
+            for (const Inst* t : a) {
+                auto u = std::ranges::find_if(b, [&](const Inst* o) { return shifted(t, o, k, depth + 1); });
+                if (u == b.end()) return false;
+                b.erase(u);
+            }
+        } else {
+            auto all = [&](usize flip) {
+                for (usize o = 0; o < x->ops.size(); ++o)
+                    if (!shifted(x->ops[o], y->ops[o ^ flip], k, depth + 1)) return false;
+                return true;
+            };
+            const bool swaps = x->op == Op::Mul || x->op == Op::And || x->op == Op::Or || x->op == Op::Xor;
+            ok = all(0) || (swaps && all(1));
+        }
+        if (ok) same_.push_back({x, y});
+        return ok;
+    }
+    bool terms_of(const Inst* x, Vec<const Inst*>& out) const {
+        if (x->op != Op::Add || !inside(x)) return out.push_back(x), out.size() <= 40;
+        return terms_of(x->ops[0], out) && terms_of(x->ops[1], out);
+    }
+    bool is_fixed(const Inst* l) const {
+        return any_of(fixed_, [&](const auto& p) { return p.first == l; });
+    }
+
     bool match(Block* b) {
         if (!match_shape(b)) return false;
         usize size = 0;
         for (const Block* x : blocks_) size += x->insts.size();
         if (size > 200) return false;
         counters_.clear(), results_.clear(), tests_.clear(), accesses_.clear(), strides_.clear(), wraps_.clear(), live_out_.clear(), values_.clear();
-        links_.clear(), pending_.clear();
+        links_.clear(), pending_.clear(), fixed_.clear();
+        unroll_ = 1;
         g_.reset();
         Vec<Inst*> others;
         for (Inst* p : b->phis()) {
@@ -1215,8 +1383,13 @@ class NeonLoops {
                 if (!always(x) && (i->op == Op::Store || !read_anyway(i))) return false;
                 i64 size = is_int_ty(i->mem) ? i64(ty_size(i->mem)) : 0;
                 Step s;
-                if (!size || !step_of(i->ops[0], &s) || !s.c) return false;
+                if (!size || !step_of(i->ops[0], &s)) return false;
                 if (i->op == Op::Load && !is_int_ty(i->ty)) return false;
+                if (!s.c) {
+                    if (i->op == Op::Store || !always(x)) return false;
+                    fixed_.push_back({i, nullptr});
+                    continue;
+                }
                 if (i->op == Op::Store && !is_int_ty(i->ops[1]->ty)) return false;
                 if (s.by) {
                     if (s.c < 0 || size % s.c) return false;
@@ -1224,8 +1397,9 @@ class NeonLoops {
                     for (Stride& k : strides_)
                         if (k.by == s.by) known = k.must_be == size / s.c ? true : (k.must_be = -1, true);
                     if (!known) strides_.push_back({s.by, size / s.c});
-                } else if (s.c != size) {
-                    return false;
+                } else if (s.c != size * unroll_) {
+                    if (!accesses_.empty() || s.c < 0 || s.c % size || s.c > 8 * size || !std::has_single_bit(u64(s.c / size))) return false;
+                    unroll_ = int(s.c / size);
                 }
                 narrowest = min(narrowest, size), widest = max(widest, size);
                 stores += i->op == Op::Store;
@@ -1234,15 +1408,17 @@ class NeonLoops {
         }
         for (const Stride& k : strides_)
             if (k.must_be < 0) return false;
-        if (accesses_.empty() || (!stores && results_.empty())) return false;
+        if (accesses_.empty() || (!stores && results_.empty()) || fixed_.size() > 32) return false;
+        if (unroll_ > 1 && !match_unrolled()) return false;
         int lanes = !results_.empty() ? int(max(i64{16} / narrowest, min(i64{16}, i64{32} / narrowest)))
             : int(narrowest == 1 ? 16 : 32 / narrowest);
         const bool extremes = !stores && !results_.empty() && std::ranges::all_of(results_, [](const Result& r) { return r.op == Op::Select; });
         if (extremes) lanes = 16;
-        i64 trips = constant_trips();
-        while (trips > 0 && trips < lanes && lanes > 4) lanes /= 2;
+        if (lanes < unroll_) return false;
+        i64 trips = constant_trips() * unroll_; // in lanes
+        while (trips > 0 && trips < lanes && lanes > max(4, unroll_)) lanes /= 2;
         if ((trips > 0 && trips < lanes) || lanes * narrowest < 8) return false;
-        lanes_ = lanes, rest_ = trips > 0 ? trips % lanes : lanes - 1;
+        lanes_ = lanes, rest_ = trips > 0 ? trips % lanes : lanes - unroll_;
         return build(lanes) && order_allows() && find_live_out();
     }
     // The graph for so many lanes. False: something has no node, or it isn't worth it.
@@ -1270,7 +1446,7 @@ class NeonLoops {
             results_[p.result].terms.push_back({n, p.minus});
         }
         for (Access& a : accesses_)
-            if (a.i->op == Op::Store) {
+            if (a.i->op == Op::Store && !a.part) {
                 a.value = clipped(*g_, a.i->ops[1], int(ty_size(a.i->mem)) * 8, [&](Inst* o) { return value(o); });
                 if (!a.value) a.value = g_->number(value(a.i->ops[1]));
                 if (!a.value) return false;
@@ -1283,10 +1459,10 @@ class NeonLoops {
         int scalar = 0, vector = g_->cost() + 2;
         for (const Block* x : blocks_)
             for (const Inst* i : x->insts) scalar += i->op != Op::Phi && i->op != Op::Const && i->op != Op::Br;
-        for (const Access& a : accesses_) vector += a.i->op == Op::Store ? g_->registers(int(ty_size(a.i->mem))) : 0;
+        for (const Access& a : accesses_) vector += a.i->op == Op::Store && !a.part ? g_->registers(int(ty_size(a.i->mem))) : 0;
         for (const Result& r : results_)
             vector += int(r.terms.size()) * g_->registers(r.phi->ty == Ty::I64 ? 8 : 4);
-        return vector * 2 <= scalar * lanes;
+        return vector * 2 <= scalar * iterations(lanes);
     }
     // Whether every iteration reads or writes the address of a load that not every iteration comes to.
     bool read_anyway(const Inst* l) const {
@@ -1344,31 +1520,62 @@ class NeonLoops {
         stable_sort(s->terms, [](const auto& p, const auto& q) { return p.first->id < q.first->id; });
     }
     struct Apart { // to be tested before the loop
-        const Access *store, *other;
-        bool ahead; // enough if the other starts at or after the store
+        const Inst *store, *other; // the one with the lowest address, of several with the same base
+        Sum at;                    // the other's address
+        bool ahead;                // enough if the other starts at or after the store
+        bool fixed;                // the other stays where it is
+        i64 more = 0;              // the others that this stands for reach so many bytes further
     };
     Vec<Apart> apart_;
+    bool keep_apart(const Inst* st, const Inst* o, Sum at, bool ahead, bool fixed) {
+        for (Apart& a : apart_) {
+            if (a.store != st || a.fixed != fixed || a.other->mem != o->mem || !(a.at == at)) continue;
+            const i64 d = at.c - a.at.c;
+            if (d > 256 || d < -256) continue;
+            a.more = d < 0 ? a.more - d : max(a.more, d);
+            a.ahead &= ahead;
+            if (d < 0) a.other = o, a.at = std::move(at);
+            return true;
+        }
+        apart_.push_back({st, o, std::move(at), ahead, fixed});
+        return apart_.size() <= 6;
+    }
+    // Whether a load of unrolled code, d bytes from the first store of a group, still reads what it did.
+    bool unrolled_order(usize s, usize x, i64 d) const {
+        const Access &st = accesses_[s], &l = accesses_[x];
+        const i64 size = i64(ty_size(st.i->mem)), n = d / size;
+        if (d < 0 || d % size || l.i->op == Op::Store || (l.node->users && x > s)) return false;
+        return n >= unroll_ || std::ranges::any_of(accesses_, [&](const Access& a) {
+            return a.group == st.group && a.part == n && &a > &l;
+        });
+    }
     bool order_allows() {
         apart_.clear();
         for (usize s = 0; s < accesses_.size(); ++s) {
-            if (accesses_[s].i->op != Op::Store) continue;
+            if (accesses_[s].i->op != Op::Store || accesses_[s].part) continue;
+            for (auto& [l, unused] : fixed_) {
+                const Inst* st = accesses_[s].i;
+                if (tbaa_disjoint(st, l) || distinct_objects(f_, st->ops[0], l->ops[0])) continue;
+                Sum q;
+                add_terms(l->ops[0], 1, &q);
+                if (!keep_apart(st, l, std::move(q), false, true)) return false;
+            }
             const Inst* st = accesses_[s].i;
             for (usize x = 0; x < accesses_.size(); ++x) {
                 const Inst* o = accesses_[x].i;
-                if (x == s || (o->op == Op::Store && x < s)) continue;
+                if (x == s || (o->op == Op::Store && (x < s || accesses_[x].part))) continue;
                 if (tbaa_disjoint(st, o) || distinct_objects(f_, st->ops[0], o->ops[0])) continue;
                 Sum p, q;
                 add_terms(st->ops[0], 1, &p), add_terms(o->ops[0], 1, &q);
                 i64 size = i64(ty_size(st->mem)), osize = i64(ty_size(o->mem));
-                bool before = o->op == Op::Load && x < s && size == osize;
+                bool before = o->op == Op::Load && x < s && size == osize && unroll_ == 1;
                 if (p == q && size == osize) {
                     i64 d = q.c - p.c, far = size * g_->lanes();
                     if (d >= far || d <= -far) continue;
-                    if (o->op == Op::Load && (d == 0 || (before && d > 0))) continue;
+                    if (unroll_ > 1 ? unrolled_order(s, x, d) : o->op == Op::Load && (d == 0 || (before && d > 0))) continue;
                     return false;
                 }
-                apart_.push_back({&accesses_[s], &accesses_[x], before});
-                if (apart_.size() > 6) return false;
+                if (!keep_apart(st, o, std::move(q), before, false)) return false;
             }
         }
         return true;
@@ -1394,6 +1601,10 @@ class NeonLoops {
         return ok;
     }
 
+    bool copy_moves(const Inst* x) const {
+        Step s;
+        return step_of(x, &s) && s.c != 0;
+    }
     // Copies a scalar computation of the loop. A value that has a copy in `made` is that.
     Inst* copy(Inst* x, Vec<Pair<const Inst*, Inst*>>& made, const IRBuilder& at) {
         if (!inside(x)) return x;
@@ -1430,7 +1641,7 @@ class NeonLoops {
                     l->tbaa = a.i->tbaa;
                     out.push_back(t != Ty::V128 ? vb.make(Op::Bitcast, Ty::V128, {l}) : l);
                 }
-            } else {
+            } else if (!a.part) {
                 const Vec<Inst*> x = g.get(a.value, w);
                 for (int k = 0; k < regs; ++k) {
                     Inst* y = t != Ty::V128 ? vb.make(Op::Bitcast, t, {x[usize(k)]}) : x[usize(k)];
@@ -1454,20 +1665,26 @@ class NeonLoops {
     // Fewer lanes, for what the vector loop leaves: half as many each time.
     Vec<int> steps_for_rest() {
         Vec<int> steps;
-        for (int l = lanes_ / 2; l >= 4 && rest_ >= 4 && build(l) && g_->cost() <= 32; l /= 2) steps.push_back(l);
+        for (int l = lanes_ / 2; l >= max(4, unroll_) && rest_ >= 4 && build(l) && g_->cost() <= 32; l /= 2) steps.push_back(l);
         if (!build(lanes_)) fatal("internal: a vector loop that is no longer one");
         return steps;
     }
 
     void transform() {
-        const Vec<int> steps = steps_for_rest();
-        NeonGraph& g = *g_;
         Block *guard = f_.new_block(), *v = f_.new_block(), *m = f_.new_block();
         v->vector_loop = true;
         pre_->succs.replace(b_, guard);
         guard->preds = {pre_};
-        const i64 lanes = g.lanes(), least = steps.empty() ? lanes : steps.back();
         auto gb = IRBuilder(f_).before_terminator(guard);
+        for (auto& [l, before] : fixed_) {
+            Vec<Pair<const Inst*, Inst*>> made;
+            for (Inst* p : b_->phis()) made.push_back({p, p->ops[pre_idx_]});
+            before = copy(l, made, gb);
+            before->tbaa = l->tbaa, before->mem_signed = l->mem_signed;
+        }
+        const Vec<int> steps = steps_for_rest();
+        NeonGraph& g = *g_;
+        const i64 lanes = g.lanes(), least = steps.empty() ? lanes : steps.back(), each = iterations(lanes);
         auto k64 = [&](i64 c) { return gb.entry_const(Ty::I64, c); };
         auto wide = [&](Inst* x) { return x->ty == Ty::I64 ? x : gb.make(Op::SExt, Ty::I64, {x}); };
         Vec<Pair<const Inst*, Inst*>> first;
@@ -1477,7 +1694,21 @@ class NeonLoops {
         auto require = [&](Inst* c) { ok = ok ? gb.make(Op::And, Ty::I32, {ok, c}) : c; };
         for (const Test& t : tests_) {
             Inst *l = copy(t.left, first, gb), *r = copy(t.right, first, gb), *n = nullptr;
-            if (t.step) {
+            if (t.step && !(t.uns && l->ty == Ty::I64)) {
+                const bool narrow = l->ty == Ty::I32;
+                auto small = [](const Inst* x) { Interval y = range_of(x); return y.lo >= INT32_MIN && y.hi <= INT32_MAX; };
+                const i64 top = !narrow ? INT64_MAX : t.uns ? i64{UINT32_MAX} : i64{INT32_MAX}, bottom = narrow ? i64{INT32_MIN} : INT64_MIN;
+                const bool up = copy_moves(t.right);
+                Inst* end = up ? l : r;
+                const bool passes = t.wraps && !(end->is_const() && const_imm(end->ty, end->imm) > -65536 && const_imm(end->ty, end->imm) < 65536);
+                const bool apart = !narrow && !(small(l) && small(r));
+                auto as_long = [&](Inst* x) { return narrow && t.uns ? gb.make(Op::ZExt, Ty::I64, {x}) : wide(x); };
+                if (apart) require(gb.make(Op::Sge, Ty::I32, {l, r}));
+                l = as_long(l), r = as_long(r);
+                if (passes) require(up ? gb.make(Op::Sle, Ty::I32, {l, k64(top - t.slack)}) : gb.make(Op::Sge, Ty::I32, {r, k64(bottom + t.slack)}));
+                n = gb.make(Op::Add, Ty::I64, {gb.make(Op::Sub, Ty::I64, {l, r}), k64(t.slack)});
+                n = gb.make(Op::Sar, Ty::I64, {n, k64(log2_of(int(t.step)))});
+            } else if (t.step) {
                 // If the end is so high that adding to it wraps around, it is below the start, or there seem to be fewer
                 // iterations than `least`.
                 if (t.slack) l = gb.make(Op::Add, Ty::I64, {l, k64(t.slack)});
@@ -1494,7 +1725,7 @@ class NeonLoops {
                 n = gb.make(Op::Sub, Ty::I64, {wide(l), wide(r)});
             }
             if (t.slack && !t.step) n = gb.make(Op::Add, Ty::I64, {n, k64(t.slack)});
-            require(gb.make(Op::Sge, Ty::I32, {n, k64(least - 1)}));
+            require(gb.make(Op::Sge, Ty::I32, {n, k64(iterations(least) - 1)}));
             count = count ? gb.select(gb.make(Op::Slt, Ty::I32, {n, count}), n, count) : n;
         }
         Inst* less_one = count;
@@ -1513,13 +1744,18 @@ class NeonLoops {
             require(gb.make(Op::Eq, Ty::I32, {to, gb.make(ext, Ty::I64, {gb.make(Op::Trunc, Ty::I32, {to})})}));
         }
         for (const Apart& a : apart_) {
-            i64 size = i64(ty_size(a.store->i->mem)), osize = i64(ty_size(a.other->i->mem));
-            Inst *s = copy(a.store->i->ops[0], first, gb), *o = copy(a.other->i->ops[0], first, gb);
-            auto end = [&](Inst* p, i64 n) { return gb.make(Op::Add, Ty::I64, {p, gb.make(Op::Mul, Ty::I64, {count, k64(n)})}); };
+            i64 size = i64(ty_size(a.store->mem)), osize = i64(ty_size(a.other->mem));
+            Inst *s = copy(a.store->ops[0], first, gb), *o = copy(a.other->ops[0], first, gb);
+            auto end = [&](Inst* p, i64 n) { return gb.make(Op::Add, Ty::I64, {p, gb.make(Op::Mul, Ty::I64, {count, k64(n * unroll_)})}); };
+            auto far = [&](Inst* p) {
+                if (!a.fixed) p = end(p, osize);
+                const i64 more = a.more + (a.fixed ? osize : 0);
+                return more ? gb.make(Op::Add, Ty::I64, {p, k64(more)}) : p;
+            };
             Inst* after = gb.make(Op::Uge, Ty::I32, {o, a.ahead ? s : end(s, size)});
-            require(gb.make(Op::Or, Ty::I32, {after, gb.make(Op::Ule, Ty::I32, {end(o, osize), s})}));
+            require(gb.make(Op::Or, Ty::I32, {after, gb.make(Op::Ule, Ty::I32, {far(o), s})}));
         }
-        Inst* done = gb.make(Op::And, Ty::I64, {count, k64(-lanes)});
+        Inst* done = gb.make(Op::And, Ty::I64, {count, k64(-each)});
         Block* first_step = steps.empty() ? nullptr : f_.new_block();
         Block* enough = guard; // where the vector loop starts
         if (first_step) {
@@ -1527,7 +1763,7 @@ class NeonLoops {
             gb.end(ok, enough, b_);
             enough->preds = {guard};
             IRBuilder eb(f_, enough);
-            eb.end(eb.make(Op::Sge, Ty::I32, {less_one, k64(lanes - 1)}), v, first_step);
+            eb.end(eb.make(Op::Sge, Ty::I32, {less_one, k64(each - 1)}), v, first_step);
         } else {
             gb.end(ok, v, b_);
         }
@@ -1568,7 +1804,7 @@ class NeonLoops {
         iteration(vb, scalars, updated);
         Vec<Inst*> next;
         for (usize k = 0; k < counters_.size(); ++k)
-            next.push_back(vb.make(Op::Add, counters[k]->ty, {counters[k], vb.entry_const(counters[k]->ty, counters_[k].step * lanes)}));
+            next.push_back(vb.make(Op::Add, counters[k]->ty, {counters[k], vb.entry_const(counters[k]->ty, counters_[k].step * each)}));
         Inst* more = vb.make(Op::Ne, Ty::I32, {next[0], ends[0]});
         usize p = 0;
         for (Inst* n : next) add_operand(phis[p++], n);
@@ -1605,7 +1841,7 @@ class NeonLoops {
         };
         auto left_over = [&](Block* at, i64 of) {
             IRBuilder b(f_, at);
-            return b.make(Op::Ne, Ty::I32, {b.make(Op::And, Ty::I64, {count, k64(of - 1)}), k64(0)});
+            return b.make(Op::Ne, Ty::I32, {b.make(Op::And, Ty::I64, {count, k64(iterations(of) - 1)}), k64(0)});
         };
         for (usize k = 0; k < results_.size(); ++k) updated[k] = unused_dropped(results_[k], updated[k], 0);
         Vec<Inst*> at_end = ends;
@@ -1632,7 +1868,7 @@ class NeonLoops {
                 last = l;
                 Block *x = f_.new_block(), *behind = f_.new_block();
                 IRBuilder jb(f_, join);
-                jb.end(jb.make(Op::Ne, Ty::I32, {jb.make(Op::And, Ty::I64, {count, k64(l)}), k64(0)}), x, behind);
+                jb.end(jb.make(Op::Ne, Ty::I32, {jb.make(Op::And, Ty::I64, {count, k64(iterations(l))}), k64(0)}), x, behind);
                 x->preds = {join}, behind->preds = {join, x};
                 Vec<Inst*> code;
                 g_->begin(x, &code, guard);
@@ -1647,7 +1883,7 @@ class NeonLoops {
                 iteration(xb, now, sums);
                 Vec<Inst*> counted, combined;
                 for (usize k = 0; k < counters_.size(); ++k)
-                    counted.push_back(xb.make(Op::Add, at_end[k]->ty, {at_end[k], xb.entry_const(at_end[k]->ty, counters_[k].step * l)}));
+                    counted.push_back(xb.make(Op::Add, at_end[k]->ty, {at_end[k], xb.entry_const(at_end[k]->ty, counters_[k].step * iterations(l))}));
                 for (usize k = 0; k < results_.size(); ++k) combined.push_back(folded(results_[k], unused_dropped(results_[k], sums[k], 1), xb));
                 for (Inst* i : code) x->append(i);
                 IRBuilder(f_, x).end(nullptr, behind);
