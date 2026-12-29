@@ -88,6 +88,7 @@
 #include "ir/vectorize_permute.cpp"
 #include "ir/promote.cpp"
 #include "ir/loadpromote.cpp"
+#include "ir/loadpaths.cpp"
 #include "ir/vector_buffers.cpp"
 #include "ir/unroll.cpp"
 #include "ir/slp.cpp"
