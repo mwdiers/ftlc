@@ -210,7 +210,9 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
     mark_live(img, m, glob_live, str_live);
     for (usize i = 0; i < m.globals.size(); ++i) {
         const Global& g = m.globals[i];
-        if (g.zero || !glob_live[i]) continue;
+        if (!glob_live[i]) continue;
+        need.align = max(need.align, g.align);
+        if (g.zero) continue;
         need.words |= tls_info(g);
         if (g.relocs.empty()) continue;
         need.relro |= g.readonly && !g.tls;
@@ -231,7 +233,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
     usize text_off = text_start(img);
     usize text_end = text_off + img.code_size;
-    const u64 segment_align = img.pie ? image_align(m) : page;
+    const u64 segment_align = img.pie ? need.image_align() : page;
     auto next_segment = [&](u64 prev_end, usize off) {
         return ((prev_end + segment_align - 1) & ~(segment_align - 1)) + (target_os_windows ? 0 : off & (segment_align - 1));
     };

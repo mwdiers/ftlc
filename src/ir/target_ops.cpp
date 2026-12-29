@@ -26,8 +26,8 @@ bool lower_target_ops(Function& f, bool optimized) {
         Inst* yh = op(Op::Shr, y, s32);
         Inst* p1 = op(Op::Mul, xl, yh);
         Inst* p2 = op(Op::Mul, xh, yl);
-        Inst* low = op(Op::Shr, op(Op::Mul, xl, yl), s32); // one call per statement: C++ leaves the order of arguments open
-        Inst* mid = op(Op::Add, low, op(Op::And, p1, m32));
+        Inst* carry = op(Op::Shr, op(Op::Mul, xl, yl), s32);
+        Inst* mid = op(Op::Add, carry, op(Op::And, p1, m32));
         mid = op(Op::Add, mid, op(Op::And, p2, m32));
         Inst* hi = op(Op::Mul, xh, yh);
         hi = op(Op::Add, hi, op(Op::Shr, p1, s32));
