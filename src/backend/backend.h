@@ -171,11 +171,6 @@ inline i32 add_tcb_global(IR::Module& m) {
 }
 
 constexpr StringView pie_align_message = "this -pie program's data alignment needs Linux 6.10 or newer\n";
-inline u32 image_align(const IR::Module& m) {
-    u32 a = os_info.max_page;
-    for (const auto& g : m.globals) a = max(a, g.align);
-    return a;
-}
 
 inline u32 a64_lo12_scale(u32 w) {
     return (w & 0x3B000000) != 0x39000000 ? 0 : (w & 0x04800000) == 0x04800000 && !(w >> 30) ? 4 : w >> 30;
@@ -194,7 +189,9 @@ inline u64 fp_bits(f64 x, bool single) {
 
 struct StartFixups {
     bool words = false, odd = false, relro = false;
+    u32 align = 0;
     [[nodiscard]] bool relocates() const { return words || odd; }
+    [[nodiscard]] u32 image_align(u32 page = os_info.max_page) const { return max(page, align); }
 };
 StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
