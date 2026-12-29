@@ -5594,7 +5594,7 @@ void Parser::file_scope_asm() {
                 if (unset_as == Unset) unset_labels.push_back(l);
                 else if (unset_as == Text) text_line(l + ":");
                 else data_label(l);
-            } else if (sec == Text && code_object.empty() && objects.contains(l) && globals.contains(l)) {
+            } else if (sec == Text && arch_info.arch != Arch::A64 && code_object.empty() && objects.contains(l) && globals.contains(l)) { // adr needs it near
                 sec = Data, code_object = l, pending_align = max(pending_align, code_align_seen);
                 data_label(l);
             } else if (sec == Text) {
