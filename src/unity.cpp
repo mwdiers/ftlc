@@ -67,6 +67,7 @@
 #include "ir/branches.cpp"
 #include "ir/ranges.cpp"
 #include "ir/constants.cpp"
+#include "ir/argument_copies.cpp"
 #include "ir/state_threads.cpp"
 #include "ir/value_tables.cpp"
 #include "ir/register_args.cpp"

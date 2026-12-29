@@ -210,6 +210,7 @@ bool evaluate_constant_loops(Function& f);
 bool fold_counting_loops(Function& f);
 bool count_up_loops(Function& f);
 void propagate_constant_arguments(Module& m);
+void copy_for_constant_arguments(Module& m);
 bool reciprocal_invariant_divisions(Function& f);
 void canonicalize_constants(Function& f);
 bool lower_builtin_calls(const Module& m, Function& f);
