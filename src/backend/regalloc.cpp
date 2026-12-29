@@ -1094,17 +1094,18 @@ class LinearScan {
             i32 v;
         };
         Vec<Cand> cands;
+        bool any_free = false;
         for (i32 v : spilled_) {
             const LiveInterval& iv = ivs_[v];
             if (iv.copies.empty() || iv.parent >= 0 || has_child_[v]) continue;
             f32 w = 0;
             for (auto [h, hw, edge] : iv.copies)
                 if (reg_[h] >= 0) w += hw;
-            if (w > 0) cands.push_back({w, v});
+            if (w > 0) cands.push_back({w, v}), any_free |= !covers_clobber(v);
         }
         if (cands.empty()) return;
         stable_sort(cands, [](const Cand& a, const Cand& b) { return a.w > b.w; });
-        RegMask wanted = 0;
+        RegMask wanted = any_free ? order_mask_ & cfg_.clobber_mask : 0;
         for (const Cand& c : cands)
             for (auto [h, hw, edge] : ivs_[c.v].copies)
                 if (reg_[h] >= 0) wanted |= RegMask{1} << reg_[h];
@@ -1124,6 +1125,13 @@ class LinearScan {
                     if (reg_[h2] == r) w += w2;
                 if (w > best) best = w, chosen = r;
             }
+            // It may have lost a register that survives calls, which it did not need itself.
+            if (chosen < 0 && !covers_clobber(v))
+                for (i8 r : cfg_.order)
+                    if ((cfg_.clobber_mask & ~bad) >> r & 1 && reg_free(occ, r, v)) {
+                        chosen = r;
+                        break;
+                    }
             if (chosen < 0) continue;
             reg_[v] = chosen;
             loc_[v] = chosen;
@@ -1382,9 +1390,13 @@ class LinearScan {
             if (reg_[q] < 0 || iv.parent >= 0) continue;
             f32 own = iv.weight - iv.copy_weight;
             by_web.clear();
-            f32 to_spilled = 0;
+            f32 to_spilled = 0, in_regs = 0;
             for (auto [h, w, edge] : iv.copies) {
-                if (!sp[h]) continue;
+                if (!sp[h]) {
+                    // From a slot, a copy to a register is a load; a quarter, as the partner may follow.
+                    if (reg_[h] >= 0) in_regs += w * 0.25f;
+                    continue;
+                }
                 if (ivs_[h].in_place == q) own = max(own - w, 0.0f);
                 to_spilled += w;
                 i32 r = web_root(h);
@@ -1397,7 +1409,7 @@ class LinearScan {
             f32 best_w = 0;
             for (auto [r, w] : by_web)
                 if (w > best_w) best = r, best_w = w;
-            if (best < 0 || best_w - (to_spilled - best_w) <= own) continue;
+            if (best < 0 || best_w - (to_spilled - best_w) <= own + in_regs) continue;
             WebRanges rq = slot_ranges(q);
             if (overlap(rq, web_ranges_[best])) continue;
             reg_[q] = -1;
