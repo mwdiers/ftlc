@@ -9114,7 +9114,8 @@ bool Executable::memo(IR::Function& f, int level) {
         key_u64(h, u64(level) | u64(sanitize.checks) << 8 | u64(sanitize.abort) << 40);
         key_u64(h, u64(sanitize.trap) | u64(signed_wrap) << 1 | u64(rounding_math) << 2 | u64(profiling) << 3
                        | u64(m.main == &f) << 5 | u64(f.reachable) << 6
-                       | u64(sanitize.cxx20_shift) << 7 | u64(plain_char_signed) << 8 | u64(f.o0_vector) << 9);
+                       | u64(sanitize.cxx20_shift) << 7 | u64(plain_char_signed) << 8 | u64(f.o0_vector) << 9
+                       | u64(fp_contract) << 10 | u64(f.exact_products) << 11);
         key_u64(h, u64(m.exc_flag >= 0));
         key_global(h, m, m.exc_flag, true, &p->refs);
         if (exact) {

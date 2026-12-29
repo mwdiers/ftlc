@@ -216,6 +216,7 @@ struct LinkFlags {
     bool delete_null_checks = true;
     bool wrapv = false;
     bool rounding_math = false;
+    bool fp_contract = false;
     bool unsigned_char = !Ftl::arch_info.char_signed;
     bool debug = false;
     bool ssp = false, ssp_strong = false, ssp_all = false;
@@ -434,6 +435,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-U <name>\tundefine a macro\n"
      "-funsigned-char\tplain char is unsigned\n"
      "-fwrapv\tsigned overflow wraps around\n"
+     "-ffp-contract=fast\tmay round a * b + c once (needs it for all files)\n"
      "-fno-strict-aliasing\taccesses through other types may alias\n"
      "-fstrict-std\tgive libstdc++'s hash values and glibc's random\n"
      "\tnumber sequence (the standard leaves both open)\n"
@@ -1023,6 +1025,8 @@ Options parse_args(int argc, char** argv) {
             if (!Ftl::target_has_stack_protector && a[2] != 'n' && !contains(ignored_hardening, a))
                 ignored_hardening.push_back(a);
         } else if (a == "-fhardened") o.link.hardened = true;
+        else if (a == "-ffp-contract=fast" || a == "-ffp-contract=on" || a == "-ffp-contract=off")
+            o.link.fp_contract = a == "-ffp-contract=fast";
         else if (a.starts_with("-fsanitize") || a.starts_with("-fno-sanitize"))
             sanitize_option(a);
         else if (f_switch("trapv", trapv)) {
@@ -1902,6 +1906,7 @@ struct LinkFlagField {
 constexpr LinkFlagField link_flag_fields[] = {
     {"nosa", &LinkFlags::strict_aliasing, true}, {"nonull", &LinkFlags::delete_null_checks, true},
     {"wrapv", &LinkFlags::wrapv, false},         {"frm", &LinkFlags::rounding_math, false},
+    {"fpc", &LinkFlags::fp_contract, false},
     {"uchar", &LinkFlags::unsigned_char, false}, {"debug", &LinkFlags::debug, false},
     {"ssp", &LinkFlags::ssp, false},             {"sspstrong", &LinkFlags::ssp_strong, false},
     {"sspall", &LinkFlags::ssp_all, false},      {"hardened", &LinkFlags::hardened, false},
@@ -1914,7 +1919,7 @@ void code_flags(const Options& opt) {
     Ftl::lex_options.optimize = opt.opt_level > 0, Ftl::lex_options.optimize_size = opt.opt_level == 2, Ftl::lex_options.hardened = l.hardened;
     Ftl::stack_protector = Ftl::target_has_stack_protector ? (l.ssp_all ? 3 : l.ssp_strong ? 2 : l.ssp ? 1 : 0) : 0;
     Ftl::plain_char_signed = !l.unsigned_char, Ftl::signed_wrap = l.wrapv;
-    Ftl::rounding_math = l.rounding_math;
+    Ftl::rounding_math = l.rounding_math, Ftl::fp_contract = l.fp_contract;
 }
 
 bool runtime_library(StringView n) {
@@ -2112,6 +2117,7 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.opt_level = opt.opt_level;
     u.isa = opt.isa;
     u.link = opt.link;
+    if (lang >= Options::Lang::Asm) u.link.fp_contract = true;
     return u;
 }
 
@@ -3072,6 +3078,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             for (const LinkFlagField& f : link_flag_fields)
                 if (u.link.*f.flag != LinkFlags{}.*f.flag) opt.link.*f.flag = u.link.*f.flag;
         }
+        opt.link.fp_contract = std::ranges::all_of(*units, [](const Unit& u) { return u.link.fp_contract; });
         code_flags(opt);
         opt.input = (u0.shown.empty() ? u0.path : u0.shown).c_str();
         every_header = !pull_units(*units, plan, main_lines);
