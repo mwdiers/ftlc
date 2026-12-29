@@ -970,10 +970,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
             });
             if (!pays()) return false;
         }
+        Vec<Inst*> made;
         auto before = [&](Block* b, Op op, Inst* x, Inst* y) {
+            auto same = [](const Inst* v, const Inst* w) { return v == w || (v->op == Op::Const && w->op == Op::Const && v->imm == w->imm); };
+            for (Inst* m : made)
+                if (b == pre && m->op == op && same(m->ops[0], x) && same(m->ops[1], y)) return m;
             Inst* i = f_.new_inst(op, Ty::I64);
             i->ops.push_back(x), i->ops.push_back(y);
             b->insert_before_terminator(i);
+            if (b == pre) made.push_back(i);
             return i;
         };
         auto constant = [&](i64 v) {
@@ -986,6 +991,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (v->op == Op::Const) return constant(i64(u64(v->imm) * u64(k)));
             if (k == 1) return v;
             if (k > 0 && std::has_single_bit(u64(k))) return before(pre, Op::Shl, v, constant(std::countr_zero(u64(k))));
+            if (k < 0 && std::has_single_bit(0 - u64(k))) {
+                Inst* x = k == -1 ? v : before(pre, Op::Shl, v, constant(std::countr_zero(u64(k))));
+                return before(pre, Op::Sub, constant(0), x);
+            }
             return before(pre, Op::Mul, v, constant(k));
         };
         auto sum = [&](Inst* x, Inst* y) {
@@ -1938,7 +1947,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 }
                 bool add_sub = u->op == Op::Add || (u->op == Op::Sub && second);
                 bool logic = u->op == Op::And || u->op == Op::Or || u->op == Op::Xor;
-                bool ok = i->op == Op::Mul ? add_sub : ext ? add_sub : i->op == Op::Not || ror ? logic : add_sub || logic;
+                bool ok = i->op == Op::Mul ? add_sub && u->block->loop_depth <= b->loop_depth : ext ? add_sub : i->op == Op::Not || ror ? logic : add_sub || logic;
                 Inst* other = u->ops[second ? 0 : 1];
                 if (!ok || !plain(other)) continue;
                 bool ubfx = u->op == Op::And && (i->op == Op::Shr || i->op == Op::Sar) && other->op == Op::Const && other->imm > 0

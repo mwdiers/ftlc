@@ -7,7 +7,7 @@
 namespace Ftl::IR {
 
 constexpr i64 vop_neon = vop_evex | vop_is4;
-constexpr u32 neon_gt = 6, neon_ge = 7, neon_eq = 17, neon_halving_add = 0, neon_abs_diff = 14, neon_mla = 18;
+constexpr u32 neon_gt = 6, neon_ge = 7, neon_eq = 17, neon_halving_add = 0, neon_abs_diff = 14, neon_mla = 18, neon_fcompare = 28;
 [[nodiscard]] constexpr i64 neon_vop(bool uns, int lane, u32 opc) { return vop_neon | i64{uns} << 7 | lane << 5 | opc; }
 [[nodiscard]] constexpr i64 neon_vop_mla(int lane) { return neon_vop(false, lane, neon_mla) | 1 << vop_map_shift; }
 [[nodiscard]] constexpr i64 neon_vop_add_pairs(bool uns, int lane) { return neon_vop(uns, lane, 6) | 2 << vop_map_shift; }
