@@ -2167,6 +2167,21 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 return !g->tmpl_inst && (g->in_class || g->declared_inline) && !g->is_runtime
                     && size_of[id(g)] <= inline_limit;
             };
+            auto steady_arm = [&](Inst* c) {
+                const Function* g = c->callee;
+                auto depth = in_loop.find(c);
+                if (depth == in_loop.end() || !depth_known || !g->declared_inline || g->is_runtime) return false;
+                const Block* b = c->block;
+                const Inst* t = b->preds.size() == 1 ? b->preds[0]->terminator() : nullptr;
+                if (!t || t->op != Op::CondBr) return false;
+                const Inst* test = inl.resolved(t->ops[0]);
+                return is_int_compare(test->op) && std::all_of(test->ops.begin(), test->ops.end(), [&](Inst* o) {
+                    const Inst* x = inl.resolved(o);
+                    if (x->is_const() || x->op == Op::Arg) return true;
+                    auto d = depth_at.find(x->block);
+                    return d != depth_at.end() && d->second < depth->second;
+                });
+            };
             auto cold = [&](Inst* c) {
                 if (hot) {
                     if (hot->measured_cold(c)) return true;
@@ -2176,7 +2191,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     || [&] {
                            bool guessed = false, arm = false;
                            return is_cold_call(c, inl, in_loop.contains(c), guessed, arm)
-                               && !(guessed && guess_ignored(c)) && !(arm && arm_ignored(c));
+                               && !(guessed && guess_ignored(c)) && !(arm && arm_ignored(c)) && !steady_arm(c);
                        }();
             };
             if (!vector_only && !depth_known && size < caller_cap)
@@ -2558,6 +2573,10 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 inl.size_dispatch_as_call = g->dispatch_targets >= 3 && !runs_every_iteration(*f, c->block);
                 inl.inline_call(c);
                 if (noreturn_blocks.contains(call_block)) noreturn_blocks.insert(inl.last_head());
+                if (auto d = depth_at.find(call_block); d != depth_at.end()) {
+                    i32 depth = d->second;
+                    depth_at[inl.last_head()] = depth;
+                }
                 keep_o0 &= !vector;
                 if (intrinsic[gi]) {
                     if (member_intrinsic.empty()) intrinsic[id(f)] = 1;
