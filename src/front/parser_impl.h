@@ -3524,6 +3524,7 @@ class Parser : TokenCursor, ParseState, SoftState {
         return e && e->kind == EntryKind::Var && e->depth == 0 ? e : nullptr;
     }
     UnorderedMap<u32, Func*> asm_symbol_funcs_;
+    Vec<Pair<Func*, u32>> asm_renamed_; // functions with an `__asm__` name, and the name
     Vec<Pair<Func*, Func*>> asm_same_func_;
     bool cand_filters_ = false, fn_views_ = false;
     void note_fn_view(Func* f, u32 sym, SrcLoc loc, bool first = false);
