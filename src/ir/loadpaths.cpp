@@ -247,7 +247,7 @@ class PathLoads {
         }
         if (fresh.size() > 3) return false;
         for (Edge& e : fresh) {
-            const Edge* same = find_if(edges_, [&](const Edge& o) {
+            auto same = find_if(edges_, [&](const Edge& o) {
                 return o.from == e.from && o.to == e.to && o.load->ty == l->ty && o.load->mem_signed == l->mem_signed
                     && alike(o.load, l, base_offset(l->ops[0]));
             });
