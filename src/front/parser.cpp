@@ -254,6 +254,7 @@ Program Parser::run() {
     drain_lazy();
     define_late_asm();
     define_asm_calls_by_id();
+    reach_asm_variables();
     finish_gates();
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();

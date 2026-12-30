@@ -892,6 +892,7 @@ class Lowerer {
         return g;
     }
     Inst* var_addr(const Var* v) {
+        if (v->at_ptr) [[unlikely]] return load(v->at_ptr->ty, var_addr(v->at_ptr)); // in assembly's code
         return sh_.section_at.empty() ? global_addr(v->id) : section_addr(v);
     }
     [[gnu::noinline, gnu::cold]] Inst* section_addr(const Var* v) {

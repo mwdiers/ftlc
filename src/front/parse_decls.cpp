@@ -5546,81 +5546,6 @@ void Parser::file_scope_asm() {
         prev = sec, sec = s, unset_as = Unset, tls = false;
     };
     StringView all(text);
-    // Labels that only the function around them uses.
-    auto local_label = [&](StringView l) {
-        return l.starts_with(".L") || (l[0] >= '0' && l[0] <= '9') || (target_os_macos && l[0] == 'L' && !globals.contains(String(l)));
-    };
-    // The names in code that must stay near it: all but those reached by page, which can be anywhere.
-    StringSet near;
-    bool near_known = false;
-    auto stays_near = [&](const String& n) {
-        if (!exchange(near_known, true))
-            for (StringView l : asm_split(text, '\n'))
-                for (StringView st : asm_split(l, ';')) {
-                    st = trim(st);
-                    usize sp = st.find_first_of(" \t");
-                    StringView d = st.substr(0, sp);
-                    if (sp == StringView::npos || d == ".globl" || d == ".global" || d == ".private_extern" || d == ".type" || d == ".size"
-                        || d == ".weak" || d == ".hidden" || d == "adrp" || st.contains("@PAGE") || st.contains(":lo12:") || st.contains(":got"))
-                        continue;
-                    for (usize i = sp; i < st.size();) {
-                        usize e = i;
-                        while (e < st.size() && (std::isalnum(u8(st[e])) || st[e] == '_' || st[e] == '.' || st[e] == '$')) ++e;
-                        if (e > i) near.emplace(st.substr(i, e - i));
-                        i = max(e, i + 1);
-                    }
-                }
-        return n[0] >= '0' && n[0] <= '9' ? near.contains(n + "f") || near.contains(n + "b") : near.contains(n);
-    };
-    // Calls see(labels, directive) for each statement from here on, with the labels in front of it, until it returns false.
-    auto look_ahead = [&](StringView first, auto see) {
-        Vec<String> before;
-        auto look = [&](StringView st) {
-            st = trim(st);
-            for (usize c; (c = st.find(':')) > 0 && c != StringView::npos
-                          && std::all_of(st.begin(), st.begin() + c, [](char x) { return std::isalnum(u8(x)) || x == '_' || x == '.' || x == '$'; });
-                 st = trim(st.substr(c + 1)))
-                before.emplace_back(st.substr(0, c));
-            return st.empty() || see(exchange(before, {}), st.substr(0, st.find_first_of(" \t")));
-        };
-        if (!look(first)) return;
-        for (StringView rest = all; !rest.empty();) {
-            usize e = min(rest.find('\n'), rest.size());
-            StringView one = rest.substr(0, e);
-            if (one.contains('"')) {
-                if (!look(one)) return;
-            } else {
-                for (StringView st : asm_split(one, ';'))
-                    if (!look(st)) return;
-            }
-            rest.remove_prefix(min(e + 1, rest.size()));
-        }
-    };
-    auto new_section = [](StringView d) { return d == ".text" || d == ".data" || d.ends_with("section"); };
-    auto is_code = [](StringView d) { return d[0] != '.' || d == ".inst"; };
-    // Whether a global label in arm64 code names a table and not a function: only data follows, up to the next global label
-    // or the next function. C reads such a table as a variable.
-    auto names_table = [&](const String& l, StringView first) {
-        if (functions.contains(l)) return false;
-        bool data = false, near_part = false;
-        look_ahead(first, [&](const Vec<String>& labels, StringView d) {
-            if (any_of(labels, [&](const String& n) { return globals.contains(n); })) return false;
-            if (is_code(d)) data &= any_of(labels, [&](const String& n) { return !local_label(n); });
-            if (is_code(d) || new_section(d)) return false;
-            data |= is_data(d);
-            near_part |= any_of(labels, stays_near);
-            return true;
-        });
-        if (!data || near_part || stays_near(l)) return false;
-        const Entry* e = lookup(interner().intern(l));
-        return !(e && e->kind == EntryKind::Func);
-    };
-    auto table_goes_on = [&](const String& l, StringView first) {
-        bool on = false;
-        if (!globals.contains(l))
-            look_ahead(first, [&](const Vec<String>&, StringView d) { return !(on = is_data(d)) && !is_code(d) && !new_section(d); });
-        return on;
-    };
     for (usize counted = 0; !all.empty();) {
         if (by_line)
             for (usize at = usize(all.data() - text.data()); counted < at; ++counted)
@@ -5646,15 +5571,13 @@ void Parser::file_scope_asm() {
                       && line.substr(0, c).find_first_not_of(label_chars) == StringView::npos;
              line = trim(line.substr(c + 1))) {
             String l(line.substr(0, c));
-            if (!code_object.empty() && !(arch_info.arch == Arch::A64 ? table_goes_on(l, line.substr(c + 1)) : l.starts_with(".L") || objects.contains(l)))
-                end_code_object();
+            if (!code_object.empty() && !l.starts_with(".L") && !objects.contains(l)) end_code_object();
             if (sec == Unset) {
                 if (unset_as != Unset && (l[0] < '0' || l[0] > '9') && !l.starts_with(".L")) flush(), unset_as = Unset;
                 if (unset_as == Unset) unset_labels.push_back(l);
                 else if (unset_as == Text) text_line(l + ":");
                 else data_label(l);
-            } else if (sec == Text && code_object.empty() && globals.contains(l)
-                       && (arch_info.arch == Arch::A64 ? own_labels && names_table(l, line.substr(c + 1)) : objects.contains(l))) {
+            } else if (sec == Text && arch_info.arch != Arch::A64 && code_object.empty() && objects.contains(l) && globals.contains(l)) { // adr needs it near
                 sec = Data, code_object = l, pending_align = max(pending_align, code_align_seen);
                 data_label(l);
             } else if (sec == Text) {
