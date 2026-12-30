@@ -1570,14 +1570,25 @@ struct A64Gas {
             if (!asm_number(asm_trim(arg.substr(0, arg.find(','))), v) || v < 0 || v > (d == ".balign" ? 4096 : 12))
                 return fail("bad alignment in '" + String(d) + "'");
             usize a = d == ".balign" ? usize(v) : usize{1} << v;
-            if (a < 4) return;
             if (a & (a - 1)) return fail("alignment not a power of 2");
+            while (a && out.size() % min(a, usize{4})) out += '\0';
+            if (a < 4) return;
             max_align = max(max_align, a);
             while (out.size() % a) ins(0xD503201Fu);
             return;
         }
         if (d.starts_with(".aeabi_") || d == ".arch" || d == ".arch_extension" || d == ".cpu" || d == ".func" || d == ".endfunc") return;
         if (d == ".ltorg" || d == ".pool") return pool();
+        if (d == ".inst") {
+            if (out.size() % 4) return fail("an instruction at an unaligned address");
+            for (StringView s : asm_split(arg, ',')) {
+                i64 v = 0;
+                if (!asm_number(asm_trim(s), v) || v < INT32_MIN || v > i64(UINT32_MAX))
+                    return fail("'" + String(asm_trim(s)) + "' is not a 32-bit number");
+                ins(u32(v));
+            }
+            return;
+        }
         if (int w = asm_data_width(d)) {
             for (StringView s : asm_split(arg, ',')) {
                 i64 v = 0;
