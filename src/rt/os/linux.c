@@ -13,6 +13,7 @@ __attribute__((noinline)) void longjmp(long* env, int v) { __builtin_syscall(__F
 int sigsetjmp(long* env, int savemask) { return (int)__builtin_syscall(__FTL_NR_getpid) & 0; }
 long __ftl_vdso_call(long id, long* ts, long fn) { return __builtin_syscall(__FTL_NR_clock_gettime, id, (long)ts, fn); }
 #endif
+__attribute__((noinline, cold)) long __ftl_fnptr_raw_wide(long id) { return __builtin_syscall(__FTL_NR_getpid, id); }
 __attribute__((noinline, cold)) long __ftl_fnptr_raw(long id) { return __builtin_syscall(__FTL_NR_getpid, id); }
 void _Exit(int code) { __builtin_syscall(__FTL_NR_exit_group, code); }
 void _exit(int code) { __builtin_syscall(__FTL_NR_exit_group, code); }
@@ -203,6 +204,7 @@ void __ftl_thread_exit(void* r) {
   if (__FTL_XADD4(&__ftl_live_threads, -1) == 1) exit(0);
   if (!t) {
     __builtin_syscall(__FTL_NR_set_tid_address, (long)&__ftl_main_thread.tid);
+    if (__builtin_ftl_glibc_bridge()) __builtin_ftl_glibc_bridge_leave(t, r);
     for (;;) __builtin_syscall(__FTL_NR_exit, 0);
   }
   if (__ftl_alloca_base)
@@ -211,6 +213,7 @@ void __ftl_thread_exit(void* r) {
   __ftl_spare_put_all_at_exit();
   for (int k = 0; k < 2; k++)
     if (__ftl_big_cache[k]) __builtin_syscall(__FTL_NR_munmap, (long)(__ftl_big_cache[k] - 16), __ftl_big_size(__ftl_big_cache[k]) + 16);
+  if (__builtin_ftl_glibc_bridge()) __builtin_ftl_glibc_bridge_leave(t, r);
   for (;;) __builtin_syscall(__FTL_NR_exit, 0);
 }
 void __ftl_thread_main(struct __ftl_thread* t) {
@@ -231,6 +234,10 @@ static struct __ftl_thread* __ftl_stack_cache;
 static long __ftl_stack_cache_bytes;
 static int __ftl_stack_cache_n;
 static void __ftl_stack_release(struct __ftl_thread* t) {
+  if (__builtin_ftl_glibc_bridge()) {
+    __builtin_ftl_glibc_bridge_release(t);
+    return;
+  }
   if (__ftl_stack_cache_n == 16 || __ftl_stack_cache_bytes + t->map_size > (64L << 20)) {
     __builtin_syscall(__FTL_NR_munmap, (long)t->map, t->map_size);
     return;
@@ -283,6 +290,7 @@ struct __ftl_thread* __ftl_thread_create_stack(void* (*fn)(void*), void* arg, lo
   if (!__ftl_threaded) __FTL_OSB(1), __ftl_sin_share();
   __ftl_threaded = 1;
   if (!stack) stack = __ftl_thread_stack;
+  if (__builtin_ftl_glibc_bridge()) return __builtin_ftl_glibc_bridge_create(fn, arg, stack, out, top);
   long align = __ftl_tls_info[3];
   long g = (long)__FTL_PAGE, pm = g - 1;
 #if defined(__ftl_host_os__)
@@ -613,7 +621,9 @@ static int __ftl_fork_signal(long sig) {
   __ftl_flush();
   errno = e;
   __ftl_fork_prepare();
-  long r = __builtin_syscall(__FTL_NR_clone, sig, 0, 0, 0, 0);
+  long r;
+  if (__builtin_ftl_glibc_bridge()) r = __builtin_ftl_glibc_bridge_fork(sig);
+  else r = __builtin_syscall(__FTL_NR_clone, sig, 0, 0, 0, 0);
   __ftl_fork_after(r == 0);
   return (int)__ftl_sysret(r);
 }

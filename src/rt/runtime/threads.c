@@ -20,7 +20,10 @@ long __ftl_now_ns(void) {
 #endif
   return ts[0] * 1000000000 + ts[1];
 }
-void* __ftl_self_tp(void) { return (void*)__builtin_ftl_asm(19); }
+void* __ftl_self_tp(void) {
+  if (__builtin_ftl_glibc_bridge()) return __builtin_ftl_glibc_bridge_self();
+  return (void*)__builtin_ftl_asm(19);
+}
 int sched_yield(void);
 void __ftl_mutex_lock_slow(int* m) {
   for (int spin = 0; spin < 100; spin++) {
@@ -602,6 +605,7 @@ int pthread_getattr_np(pthread_t t, pthread_attr_t* a) {
     return 0;
   }
 #endif
+  else if (__builtin_ftl_glibc_bridge()) __builtin_ftl_glibc_bridge_stack(h, &lo, &hi);
   else lo = (long)h->map + 4096, hi = (long)h->map + h->map_size;
   a->__stack = hi > lo ? hi - lo : __ftl_thread_stack;
   a->__r[1] = lo + a->__stack;
@@ -680,6 +684,7 @@ void __ftl_cleanup_unwind(void) {
 }
 int pthread_yield(void) { return sched_yield(); }
 int __ftl_thread_tid(pthread_t t) {
+  if (__builtin_ftl_glibc_bridge() && t != (pthread_t)&__ftl_main_thread) return __builtin_ftl_glibc_bridge_tid((struct __ftl_thread*)t);
   if (t != (pthread_t)&__ftl_main_thread) return ((struct __ftl_thread*)t)->tid;
   return __FTL_LOAD4(&__ftl_main_thread.tid) ? (int)__builtin_syscall(__FTL_NR_getpid) : 0;
 }

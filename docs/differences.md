@@ -8,7 +8,8 @@ does not support gives one error (the few noted below throw at run time instead)
 ## Building
 
 - The output is one executable: static on Linux; on macOS and Windows it links only the system's own libraries.
-  No shared libraries; `dlopen` returns null.
+  No shared libraries at link time; `dlopen` works on macOS and Windows, and on Linux with `-fdlopen`
+  ([shared-libraries.md](shared-libraries.md), experimental).
 - FTLC links only what it compiles: no prebuilt `.o`, `.a` or `.so`. Put a library's sources on the command line.
 - All source files of one command are compiled together; each header is read once.
 - A system header FTLC does not provide (`<sys/...>`, `<linux/...>` ...) is read as empty when included, and
