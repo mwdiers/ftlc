@@ -75,17 +75,7 @@ Program Parser::run() {
         while (first->link) first = first->link;
         link_to(f, first, true);
     }
-    for (usize k = 0; k < asm_renamed_.size(); ++k) { // names of the C library's functions that no file defines
-        auto [f, name] = asm_renamed_[k];
-        if (f->body || f->link || f->runtime || !(f->referenced || f->address_used) || asm_funcs_.contains(name)
-            || any_of(prog_.funcs, [&](Func* d) {
-                   return d->body && !d->runtime && d->name == name && !c_static_fns_.contains(d)
-                       && (d->extern_c || (unit_langs_ ? d->c_linkage == 1 : !cxx()));
-               }))
-            continue;
-        if (Func* r = runtime_func(interner().name(name)); r && r != f && r->c_runtime)
-            if (!alias_thunk(f, r) && same_type(f->ty, r->ty)) use(r), f->link = r;
-    }
+    link_asm_names();
     if (unit_langs_) set_lang(lib_cxx_);
     if (unit_langs_ || !c_view_first_.empty())
         for (Func* f : prog_.funcs)
@@ -125,6 +115,7 @@ Program Parser::run() {
                     lazy_queue_.push_back(m);
             drain_lazy();
         }
+    if (!asm_renamed_.empty()) link_asm_names(), drain_lazy();
     define_decl_only_instances();
     program_end_ = true;
     f64 fv;
@@ -1258,8 +1249,19 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 }
                 StringView symbol = label;
                 if (target_os_macos && symbol.starts_with('_')) symbol.remove_prefix(1); // C's `f` is `_f` there
-                if (decl && interner().name(decl->sym) != symbol)
-                    lx.asm_labels[u64{decl->sym} << 32 | decl->line] = interner().intern(symbol);
+                if (decl && interner().name(decl->sym) != symbol) {
+                    const Token* first = decl;
+                    while (first > &t[from] && first[-1].line == decl->line && first[-1].kind != Tok::Semi
+                           && first[-1].kind != Tok::LBrace && first[-1].kind != Tok::RBrace)
+                        --first;
+                    LexResult::AsmLabel l{min(first->col, decl->col), decl->col, interner().intern(symbol)};
+                    auto& labels = lx.asm_labels[u64{decl->sym} << 32 | decl->line];
+                    for (const auto& o : labels)
+                        if (o.to == l.to && o.label != l.label)
+                            fatal(decl->loc(), "one macro declares '%s' twice with different __asm__ names: not supported",
+                                  String(interner().name(decl->sym)).c_str());
+                    labels.push_back(l);
+                }
                 if (prev.kind == Tok::Ident) {
                     for (usize k = w; k > from; --k) {
                         Tok kd = t[k - 1].kind;
@@ -1818,8 +1820,8 @@ void Parser::facts_of_defining_unit() {
 
 void Parser::unit_weak_end() {
     auto labeled = [&](u32 t) -> Func* {
-        for (const auto& [key, label] : lx_.asm_labels)
-            if (const Entry* e = label == t ? lookup(u32(key >> 32)) : nullptr;
+        for (const auto& [key, labels] : lx_.asm_labels)
+            if (const Entry* e = contains(labels, t, &LexResult::AsmLabel::label) ? lookup(u32(key >> 32)) : nullptr;
                 e && e->kind == EntryKind::Func)
                 return static_cast<Func*>(e->p);
         return nullptr;
