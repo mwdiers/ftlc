@@ -8,7 +8,7 @@
 // ArmForm in src/ir/ir.h; 0 copies), and bit 36 keeps the second source in v0-v15. __builtin_ftl_vng returns a
 // general register instead. An operand passed by address is read, and a result is written, in its own size.
 
-//@section-c arm_neon.h
+//@section-c &arm_neon.h
 #if defined(__aarch64__)
 #include <stdint.h>
 

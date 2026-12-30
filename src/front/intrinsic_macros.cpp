@@ -340,7 +340,7 @@ String intrinsic_defs() {
 String neon_macros() {
     String r;
     StringView pre(Ftl::prelude_source);
-    usize at = pre.find("//@section-c arm_neon.h");
+    usize at = pre.find("//@section-c &arm_neon.h");
     StringView sec = pre.substr(at, pre.find("\n//@section", at + 1) - at);
     for (usize pos = sec.find("\n#define "); pos != StringView::npos; pos = sec.find("\n#define ", pos + 1)) {
         StringView ln = sec.substr(pos + 1, sec.find('\n', pos + 1) - pos);
