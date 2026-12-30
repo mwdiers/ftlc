@@ -2031,7 +2031,9 @@ String asm_main_lines(StringView pp, StringView path) {
 }
 
 String asm_as_c(StringView s) {
-    String out = "__asm__(\".ftl_assembly_file;\"";
+    // On arm64 macOS, `;` starts a comment and `%%` separates statements.
+    constexpr bool semicolon = !Ftl::target_os_macos || Ftl::arch_info.arch != Ftl::Arch::A64;
+    String out = String("__asm__(\".ftl_assembly_file") + (semicolon ? ";" : "%%") + "\"";
     for (StringView line : Ftl::split(s, '\n')) {
         out += '"';
         for (char c : line)
