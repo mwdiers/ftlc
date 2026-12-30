@@ -4219,6 +4219,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     }
     [[gnu::noinline]] const Entry* class_before_colons_slow(u32 sym, const Entry* e) const;
     const Entry* lookup(u32 sym) const;
+    [[gnu::noinline]] const Entry* std_float_name(u32 sym, const Entry* e) const;
+    bool neon_names_here() const;
     [[gnu::noinline]] const Entry* lookup_program_name(u32 sym, const Entry* e) const;
     [[gnu::noinline]] const Entry* base_hides_class(u32 sym, const Entry* e) const;
     const Entry* base_class_name(u32 sym) const;
