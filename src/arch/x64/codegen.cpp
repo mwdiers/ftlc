@@ -8423,9 +8423,41 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
                 return;
             }
     if (f->is_runtime && f->name == "__ftl_fnptr_raw") {
-        for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x15, 0x49, 0x89, 0xFB, 0x48,
+        for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x17, 0x49, 0x89, 0xFB, 0x48,
                      0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4C, 0x89, 0xC1, 0x4D, 0x89,
-                     0xC8, 0x41, 0xFF, 0xE3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})
+                     0xC8, 0xB0, 0x08, 0x41, 0xFF, 0xE3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})
+            out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_fnptr_raw_wide") {
+        for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x3F, 0x55, 0x48, 0x89, 0xE5, 0x49, 0x89, 0xFB})
+            out.a.byte(b);
+        for (int k = 10; k >= 1; --k)
+            for (int b : {0xFF, 0x75, 16 + 8 * k}) out.a.byte(u8(b));
+        for (u8 b : {0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4C, 0x89, 0xC1, 0x4D, 0x89, 0xC8, 0x4C,
+                     0x8B, 0x4D, 0x10, 0xB0, 0x08, 0x41, 0xFF, 0xD3, 0xC9, 0xC3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})
+            out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_glibc_bridge_call") {
+        for (u8 b : {0x41, 0xFF, 0xE0}) out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_glibc_bridge_entry") {
+        for (u8 b : {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x48, 0x83, 0xEC, 0x08}) out.a.byte(b);
+        if (Function* g = find_function(m, "__ftl_glibc_bridge_thread_main")) out.calls.push_back({out.a.call(), g});
+        for (u8 b : {0x48, 0x83, 0xC4, 0x08, 0xC3}) out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_glibc_bridge_main_entry") {
+        for (u8 b : {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x48, 0x83, 0xEC, 0x08}) out.a.byte(b);
+        if (m.main) out.calls.push_back({out.a.call(), m.main});
+        for (u8 b : {0x48, 0x83, 0xC4, 0x08, 0xC3}) out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_glibc_bridge_start_main") {
+        for (u8 b : {0x48, 0x89, 0xC8, 0x31, 0xC9, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9, 0x48, 0x83, 0xEC, 0x18, 0x48,
+                     0x89, 0x24, 0x24, 0xFF, 0xD0, 0x0F, 0x0B})
             out.a.byte(b);
         return;
     }
@@ -8698,8 +8730,9 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
         img.a.rip_rel = false;
         img.add_abs({u32(img.a.last_abs_disp), g, 0, false, false, false, false, false, true});
     };
-    img.a.mov_r_i32(RDI, 0x1002);
-    if (img.link.pie) {
+    if (glibc_bridge) {
+        img.a.mov_rr(R12, RDX, true);
+    } else if (img.a.mov_r_i32(RDI, 0x1002); img.link.pie) {
         address(RSI, img.link.tcb);
         img.a.mov_mr(Mem{RSI, NoReg, 1, 0}, RSI, 8);
     } else {
@@ -8707,8 +8740,7 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
         img.add_abs({u32(img.a.pos()), img.link.tcb, 0, false});
         img.a.u32le(0);
     }
-    img.a.mov_r_i32(RAX, 158);
-    img.a.syscall();
+    if (!glibc_bridge) img.a.mov_r_i32(RAX, 158), img.a.syscall();
     constexpr StringView gate = "__ftl_cpu_gate";
     bool own_gate = false;
     for (Function* f : m.funcs)
@@ -8735,12 +8767,16 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
             img.add_abs({u32(img.a.last_abs_disp), i32(g), 0, false});
         }
     if (stack_protector) {
-        if (Function* f = find_function(m, "__ftl_ssp_init")) img.add_call(img.a.call(), f);
+        if (Function* f = find_function(m, "__ftl_ssp_init"); f && !glibc_bridge) img.add_call(img.a.call(), f);
         img.a.mov_rm(RDI, Mem{RSP, NoReg, 1, 0}, false);
         img.a.lea(RSI, Mem{RSP, NoReg, 1, 8});
     }
     img.a.lea(RDX, Mem{RSP, RDI, 8, 16});
-    if (m.main) img.add_call(img.a.call(), m.main);
+    if (glibc_bridge) img.a.alu_ri(Alu::And, RSP, -16, true);
+    if (Function* f = find_function(m, "__ftl_glibc_bridge_start"); f && glibc_bridge) {
+        img.a.mov_rr(RDX, R12, true);
+        img.add_call(img.a.call(), f);
+    } else if (m.main) img.add_call(img.a.call(), m.main);
     img.a.mov_rr(RDI, RAX, false);
     img.add_call(img.a.call(), exit_fn);
     img.a.ud2();
@@ -9432,6 +9468,17 @@ void Executable::write(const char* path) {
         if (func_code_cache) func_code_cache->fresh.push_back(std::move(code_of(f).cached));
         delete &code_of(f);
         f->code = nullptr;
+    }
+    for (const auto& [address, f] : m.callbacks) {
+        while (img.a.pos() % 16) img.a.byte(0xCC);
+        address->text_pos = i64(img.a.pos());
+        for (u8 b : {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3}) img.a.byte(b);
+#if defined(FTL_OS_WINDOWS)
+        host_callback(img.a, f->params, f, nullptr, find_function(m, "__ftl_host_attach"), false,
+                      [&](Function* g) { img.add_call(img.a.call(), g); });
+#else
+        img.add_call(img.a.jmp(), f);
+#endif
     }
 #if defined(FTL_OS_WINDOWS)
     append_host_thunks(img, m);

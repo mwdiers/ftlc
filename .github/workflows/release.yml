@@ -163,9 +163,11 @@ jobs:
               --jq '[.[] | select(.isPrerelease == false and .isDraft == false)] | length')
             if [ "$stable" -gt 0 ]; then pre=--prerelease; fi
           fi
+          # The notes are exactly this version's file, docs/changes/v<version>.md.
+          notes=docs/changes/v$VERSION.md
+          if [ ! -f "$notes" ]; then notes=notes.md; echo "FTLC $VERSION" > notes.md; fi
           gh release create "$VERSION" dist/* checksums.txt latest.txt LICENSE docs/apache-2.0.txt --target "$GITHUB_SHA" \
-            --title "FTLC $VERSION" $pre \
-            --notes "Install: \`curl -fsSL https://ftlc.sh | bash\`. News: https://rysana.com/ftlc/news. Licenses: LICENSE, apache-2.0.txt (third-party parts of the runtime)."
+            --title "FTLC $VERSION" $pre --notes-file "$notes"
       - name: Seed for the next release
         if: steps.seed.outputs.cache-hit != 'true'
         run: mkdir -p seed && cp build/stage2 seed/ftlc
