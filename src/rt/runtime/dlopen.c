@@ -48,6 +48,10 @@ void* __darwin_pthread_getspecific(unsigned long); int __darwin_munmap(void*, un
 static long __ftl_visitor_block(long align) { return (__ftl_tls_info[1] + 128 + 3 * align + 16383) & ~16383L; }
 static void __ftl_visitor_attach(void) {
   if (__darwin_pthread_getspecific(__ftl_tls_key)) return;
+  if (__FTL_LOAD4(&__ftl_visitor_key_made) > 0) {
+    void* tcb = __darwin_pthread_getspecific(__ftl_visitor_key);
+    if (tcb) return (void)__darwin_pthread_setspecific(__ftl_tls_key, tcb);
+  }
   long align = __ftl_tls_info[3], tls = __ftl_tls_info[1], init = __ftl_tls_info[4];
   char* map = (char*)__darwin_mmap(0, (unsigned long)__ftl_visitor_block(align), 3, 0x1002, -1, 0);
   if (map == (char*)-1L) __darwin__exit(134);
@@ -59,7 +63,8 @@ static void __ftl_visitor_attach(void) {
   __darwin_pthread_setspecific(__ftl_tls_key, tcb);
 }
 static int __ftl_visitor_key_new(void* gone) { return __darwin_pthread_key_create(&__ftl_visitor_key, gone); }
-static void __ftl_visitor_key_set(void* v) { __darwin_pthread_setspecific(__ftl_visitor_key, v); }
+static void __ftl_visitor_key_set(void* v) { (void)v, __darwin_pthread_setspecific(__ftl_visitor_key, __darwin_pthread_getspecific(__ftl_tls_key)); }
+static void __ftl_visitor_back(void* tcb) { __darwin_pthread_setspecific(__ftl_tls_key, tcb); }
 static void __ftl_visitor_free(void) {
   char* tcb = (char*)__darwin_pthread_getspecific(__ftl_tls_key);
   __darwin_pthread_setspecific(__ftl_tls_key, 0);
@@ -69,6 +74,7 @@ static void __ftl_visitor_free(void) {
 unsigned __k32_FlsAlloc(void*); int __k32_FlsSetValue(unsigned, void*); void* __k32_TlsGetValue(unsigned); int __k32_VirtualFree(void*, unsigned long, unsigned);
 int __k32_TlsSetValue(unsigned, void*); unsigned long __k32_VirtualQuery(const void*, void*, unsigned long);
 static void __ftl_visitor_attach(void) {}
+static void __ftl_visitor_back(void* v) { (void)v; }
 static int __ftl_visitor_key_new(void* gone) { return (__ftl_visitor_key = __k32_FlsAlloc(gone)) == 0xffffffffUL; }
 static void __ftl_visitor_key_set(void* v) { __k32_FlsSetValue((unsigned)__ftl_visitor_key, v); }
 static void __ftl_visitor_free(void) {
@@ -81,6 +87,7 @@ static void __ftl_visitor_free(void) {
 #endif
 static void __ftl_visitor_end(void* v) {
   if (!v) return;
+  __ftl_visitor_back(v);
   __ftl_visitor_gone();
   __ftl_visitor_free();
 }
@@ -93,7 +100,7 @@ __attribute__((noinline)) void __ftl_callback_enter(void) {
   __ftl_visitor.tid = __ftl_tid = (int)tid;
   __ftl_self_thread = &__ftl_visitor;
   __ftl_spin_lock(&__ftl_visitor_key_lock);
-  if (!__ftl_visitor_key_made) __ftl_visitor_key_made = __ftl_visitor_key_new((void*)__builtin_ftl_callback(__ftl_visitor_end)) ? -1 : 1;
+  if (!__ftl_visitor_key_made) __FTL_STORE4(&__ftl_visitor_key_made, __ftl_visitor_key_new((void*)__builtin_ftl_callback(__ftl_visitor_end)) ? -1 : 1);
   __ftl_spin_unlock(&__ftl_visitor_key_lock);
   if (__ftl_visitor_key_made > 0) __ftl_visitor_key_set(&__ftl_visitor);
   __ftl_tls_init();
