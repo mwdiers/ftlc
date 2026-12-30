@@ -291,7 +291,8 @@ int scanf(const char* f, ...) {
   va_start(ap, f);
   return vscanf(f, ap);
 }
-#else
+#endif
+#ifdef __cplusplus
 double __ftl_fn_fabs(double x) { return fabs(x); }
 double __ftl_fn_fmax(double x, double y) { return y != y || (x == x && x > y) ? x : y; }
 double __ftl_fn_fmin(double x, double y) { return y != y || (x == x && x < y) ? x : y; }

@@ -1424,9 +1424,7 @@ Func* Parser::library_function(u32 name, Type* ty) {
     if (n == "printf") return rt(HookId::rt_printf);
     if (n == "scanf") return rt(HookId::rt_scanf);
     if (n == "abs") return library_function(interner().intern("labs"), ty);
-    if (n == "fabs" || n == "fmax" || n == "fmin")
-        return library_function(interner().intern("__ftl_fn_" + String(n)), ty);
-    return nullptr;
+    return n.starts_with("__") ? nullptr : library_function(interner().intern("__ftl_fn_" + String(n)), ty);
 }
 
 // Functions declared with an `__asm__` name, and C functions declared under a name that another one has from `__asm__`,
