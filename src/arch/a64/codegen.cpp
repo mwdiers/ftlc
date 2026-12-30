@@ -2368,6 +2368,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return scratch;
     }
 
+    // Copies the whole register, also for a float or a double: that is free on an Apple M4, where `fmov d0, d1` takes three cycles.
+    void fp_copy(u32 d, u32 r) {
+        if (d != r) a_.ins(vmov(d, r));
+    }
     void move(i32 dst, i32 src, const Inst* val) {
         if (dst == src || dst == no_loc) return;
         if (is_vec_ty(val->ty)) {
@@ -2392,7 +2396,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             } else if (is_slot(src)) {
                 mem_access(3, 1, dst >= V, u32(dst >= V ? dst - V : dst), SP, slot_off(src));
             } else if (dst >= V && src >= V) {
-                a_.ins(fp_unary(FpUnary::Mov, 1, u32(dst - V), u32(src - V)));
+                fp_copy(u32(dst - V), u32(src - V));
             } else if (dst >= V) {
                 a_.ins(fmov_from_gpr(1, u32(dst - V), u32(src)));
             } else if (src >= V) {
@@ -4525,7 +4529,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         auto k = static_cast<VToIntKind>(i->imm & 255);
         if (k == VToIntKind::LowF32 || k == VToIntKind::LowF64) {
             u32 d = D(i, FS0);
-            if (d != x) a_.ins(fp_unary(FpUnary::Mov, k == VToIntKind::LowF64, d, x));
+            fp_copy(d, x);
             return done(i, d);
         }
         u32 d = D(i, S0);
@@ -4600,7 +4604,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::VLane: {
                 u32 d = D(i, FS0), r = F(x, FS0);
                 if (i->imm) a_.ins(vdup_lane(3, d, r, 1));
-                else if (d != r) a_.ins(fp_unary(FpUnary::Mov, 1, d, r));
+                else fp_copy(d, r);
                 return done(i, d);
             }
             case Op::Popcnt: {
@@ -4656,7 +4660,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::FCopySign: {
                 u32 s = dbl_of(i->ty), d = D(i, FS0), y = F(i->ops[1], FS1);
                 a_.ins(s ? vushr_d(FS1, y, 63) : vushr_2s(FS1, y, 31));
-                if (u32 r = F(x, FS0); r != d) a_.ins(fp_unary(FpUnary::Mov, 1, d, r));
+                fp_copy(d, F(x, FS0));
                 a_.ins(s ? vsli_d(d, FS1, 63) : vsli_2s(d, FS1, 31));
                 return done(i, d);
             }
@@ -4721,10 +4725,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::FTrunc:
             case Op::FRound32: {
                 u32 d = D(i, FS0), r = F(x, FS0);
-                if (i->op == Op::FExt) a_.ins(x->ty == Ty::F32 ? fcvt_d_s(d, r) : fp_unary(FpUnary::Mov, 1, d, r));
-                else if (i->op == Op::FTrunc)
-                    a_.ins(x->ty == Ty::F64 ? fcvt_s_d(d, r) : fp_unary(FpUnary::Mov, 1, d, r));
-                else a_.ins(fcvt_s_d(d, r)), a_.ins(fcvt_d_s(d, d));
+                if (i->op == Op::FRound32) a_.ins(fcvt_s_d(d, r)), a_.ins(fcvt_d_s(d, d));
+                else if (i->op == Op::FExt && x->ty == Ty::F32) a_.ins(fcvt_d_s(d, r));
+                else if (i->op == Op::FTrunc && x->ty == Ty::F64) a_.ins(fcvt_s_d(d, r));
+                else fp_copy(d, r);
                 return done(i, d);
             }
             case Op::Bitcast:
