@@ -47,6 +47,7 @@ void propagate_equalities(Function& f);
 bool hoist_loop_invariants(const Module& m, Function& f, bool calls_only = false, bool* renumber = nullptr);
 bool reassociate_loop_chains(Function& f, bool self_loops = false);
 bool reassociate_by_height(Function& f);
+bool subtract_late_values_last(Function& f);
 bool unswitch_loops(Function& f);
 bool split_loop_states(Function& f);
 bool address_by_counters(Function& f);
