@@ -75,6 +75,17 @@ Program Parser::run() {
         while (first->link) first = first->link;
         link_to(f, first, true);
     }
+    for (usize k = 0; k < asm_renamed_.size(); ++k) { // names of the C library's functions that no file defines
+        auto [f, name] = asm_renamed_[k];
+        if (f->body || f->link || f->runtime || !(f->referenced || f->address_used) || asm_funcs_.contains(name)
+            || any_of(prog_.funcs, [&](Func* d) {
+                   return d->body && !d->runtime && d->name == name && !c_static_fns_.contains(d)
+                       && (d->extern_c || (unit_langs_ ? d->c_linkage == 1 : !cxx()));
+               }))
+            continue;
+        if (Func* r = runtime_func(interner().name(name)); r && r != f && r->c_runtime)
+            if (!alias_thunk(f, r) && same_type(f->ty, r->ty)) use(r), f->link = r;
+    }
     if (unit_langs_) set_lang(lib_cxx_);
     if (unit_langs_ || !c_view_first_.empty())
         for (Func* f : prog_.funcs)
