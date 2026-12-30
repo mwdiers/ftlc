@@ -7,7 +7,7 @@
 #include "ir/passes.h"
 #include "ir/util.h"
 
-// Integer vectorization for arm64: loops over arrays, and rows of statements that do the same with neighbouring elements.
+// Integer vectorization for arm64: loops over arrays, and rows of statements that do the same with neighboring elements.
 //
 // Both become a graph of nodes. A node stands for what one instruction computes in every lane; the lanes are the
 // iterations of the loop, or the statements of the row. C computes in int or wider, so each node gets the narrowest lanes
@@ -866,7 +866,7 @@ class NeonLoops {
         Inst* i;
         VNode* node;
         VNode* value;
-        int part = 0; // of a store: which one of the unroll_ neighbours it is
+        int part = 0; // of a store: which one of the unroll_ neighbors it is
         int group = -1;
     };
     struct Step {
@@ -1259,7 +1259,7 @@ class NeonLoops {
     };
     Vec<Pending> pending_;
 
-    // Unrolled code: each iteration stores unroll_ neighbours, all computed in the same way from what lies as many elements
+    // Unrolled code: each iteration stores unroll_ neighbors, all computed in the same way from what lies as many elements
     // further on. Then every one of them is a lane, and the values of the first stand for all.
     bool match_unrolled() {
         if (blocks_.size() != 1 || !results_.empty() || !strides_.empty()) return false;
@@ -1994,7 +1994,7 @@ class NeonNests {
     struct Read {
         Inst* load;
         int home;
-        enum Kind : u8 { Same, Row, Lanes } kind; // the same for every i; neighbouring elements; anything else, one by one
+        enum Kind : u8 { Same, Row, Lanes } kind; // the same for every i; neighboring elements; anything else, one by one
         bool check;
     };
     struct Carried { // a value of the inner loop with its own lanes
@@ -2687,7 +2687,7 @@ class NeonNests {
     }
 };
 
-// Rows of statements: stores to neighbouring elements, and sums of many terms, that compute the same in each lane.
+// Rows of statements: stores to neighboring elements, and sums of many terms, that compute the same in each lane.
 class NeonRows {
    public:
     NeonRows(const Module& m, Function& f) : m_(m), f_(f) {}
