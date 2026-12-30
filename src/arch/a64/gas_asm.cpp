@@ -1578,6 +1578,16 @@ struct A64Gas {
         }
         if (d.starts_with(".aeabi_") || d == ".arch" || d == ".arch_extension" || d == ".cpu" || d == ".func" || d == ".endfunc") return;
         if (d == ".ltorg" || d == ".pool") return pool();
+        if (d == ".inst") {
+            if (out.size() % 4) return fail("an instruction at an unaligned address");
+            for (StringView s : asm_split(arg, ',')) {
+                i64 v = 0;
+                if (!asm_number(asm_trim(s), v) || v < INT32_MIN || v > i64(UINT32_MAX))
+                    return fail("'" + String(asm_trim(s)) + "' is not a 32-bit number");
+                ins(u32(v));
+            }
+            return;
+        }
         if (int w = asm_data_width(d)) {
             for (StringView s : asm_split(arg, ',')) {
                 i64 v = 0;
