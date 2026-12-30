@@ -327,3 +327,43 @@ double carg(double _Complex z) { return atan2(cimag(z), creal(z)); }
 float cargf(float _Complex z) { return atan2f(cimagf(z), crealf(z)); }
 long double cargl(long double _Complex z) { return atan2l(cimagl(z), creall(z)); }
 #endif
+#ifdef __cplusplus
+//@expand
+#define __FTL_CPART(T, S, C) \
+  T __ftl_fn_creal##S(struct C z) { return z.re; } \
+  T __ftl_fn_cimag##S(struct C z) { return z.im; } \
+  T __ftl_fn_cabs##S(struct C z) { return hypot##S(z.re, z.im); } \
+  T __ftl_fn_carg##S(struct C z) { return atan2##S(z.im, z.re); } \
+  struct C __ftl_fn_conj##S(struct C z) { z.im = -z.im; return z; }
+__FTL_CPART(double, , __ftl_cplx)
+__FTL_CPART(float, f, __ftl_cplxf)
+__FTL_CPART(long double, l, __ftl_cplx)
+#undef __FTL_CPART
+struct __ftl_cplx __ftl_fn_cproj(struct __ftl_cplx z) { return __ftl_cproj(z); }
+struct __ftl_cplxf __ftl_fn_cprojf(struct __ftl_cplxf z) { return __ftl_cc2f(__ftl_cproj(__ftl_cf2c(z))); }
+struct __ftl_cplx __ftl_fn_cprojl(struct __ftl_cplx z) { return __ftl_cproj(z); }
+struct __ftl_cplx __ftl_fn_cpow(struct __ftl_cplx z, struct __ftl_cplx w) { return __ftl_ck(15, z, w); }
+struct __ftl_cplxf __ftl_fn_cpowf(struct __ftl_cplxf z, struct __ftl_cplxf w) { return __ftl_ckf(15, z, w); }
+struct __ftl_cplx __ftl_fn_cpowl(struct __ftl_cplx z, struct __ftl_cplx w) { return __ftl_ck(15, z, w); }
+//@expand
+#define __FTL_CFN(name, op) \
+  struct __ftl_cplx __ftl_fn_##name(struct __ftl_cplx z) { return __ftl_ck(op, z, z); } \
+  struct __ftl_cplxf __ftl_fn_##name##f(struct __ftl_cplxf z) { return __ftl_ckf(op, z, z); } \
+  struct __ftl_cplx __ftl_fn_##name##l(struct __ftl_cplx z) { return __ftl_ck(op, z, z); }
+__FTL_CFN(cexp, 0)
+__FTL_CFN(clog, 1)
+__FTL_CFN(csqrt, 2)
+__FTL_CFN(csinh, 3)
+__FTL_CFN(ccosh, 4)
+__FTL_CFN(csin, 5)
+__FTL_CFN(ccos, 6)
+__FTL_CFN(ctanh, 7)
+__FTL_CFN(ctan, 8)
+__FTL_CFN(casinh, 9)
+__FTL_CFN(casin, 10)
+__FTL_CFN(cacos, 11)
+__FTL_CFN(cacosh, 12)
+__FTL_CFN(catanh, 13)
+__FTL_CFN(catan, 14)
+#undef __FTL_CFN
+#endif
