@@ -221,12 +221,16 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
     return need;
 }
 
+usize text_start(const LinkImage& img) {
+    usize align = max<usize>(img.code_align, 16), headers = img.pie ? 8 : 4;
+    return target_os_windows ? page : (64 + headers * 56 + align - 1) & ~(align - 1);
+}
+
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const u64 image_base = img.pie ? 0 : fixed_image_base;
     const StartFixups need = start_fixups(img, m);
-    const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
-    usize text_align = max<usize>(img.code_align, 16);
-    usize text_off = target_os_windows ? page : (64 + headers * 56 + text_align - 1) & ~(text_align - 1);
+    [[maybe_unused]] const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
+    usize text_off = text_start(img);
     usize text_end = text_off + img.code_size;
     const u64 segment_align = img.pie ? need.image_align() : page;
     auto next_segment = [&](u64 prev_end, usize off) {
