@@ -1641,6 +1641,50 @@ void Parser::define_asm_calls_by_id() {
     asm_by_id_->body = asm_defined_body(asm_by_id_, lx_.strings.size() - 1);
 }
 
+// The label in assembly's code that defines v, a variable that C only declares.
+Pair<Func*, i64> Parser::asm_label_of(const Var* v) {
+    if (arch_info.arch != Arch::A64 || v->has_init || v->tls || !(v->undefined || v->weak_undef)) return {};
+    auto names = [&](u32 sym) {
+        const Entry* e = lookup(sym);
+        auto h = unit_hidden_vars_.find(sym);
+        return (e && e->p == v) || (h != unit_hidden_vars_.end() && h->second == v);
+    };
+    auto it = asm_funcs_.find(v->name);
+    if (it == asm_funcs_.end() || !names(v->name)) // it may have another name for assembly: `extern int x __asm__("y");`
+        it = std::ranges::find_if(asm_funcs_, [&](const auto& f) { return names(f.first); });
+    if (it == asm_funcs_.end()) return {};
+    return {asm_files_[it->second.first].host, i64(it->second.second)};
+}
+
+// A variable that assembly defines in its code, where `adr` needs it, has no place among C's data.
+// C reaches it through a pointer to the label; initializers get its address.
+void Parser::reach_asm_variables() {
+    if (asm_funcs_.empty()) return;
+    bool any = false;
+    for (usize k = 0, n = prog_.globals.size(); k < n; ++k) {
+        Var* v = prog_.globals[k];
+        if (!v || !v->referenced) continue;
+        auto [host, at] = asm_label_of(v);
+        if (!host) continue;
+        Var* p = new_global(String(interner().name(v->name)) + ".address", ptr(char_type));
+        p->data().resize(target_ptr_size);
+        p->relocs().push_back({0, -1, nullptr, at, host});
+        p->has_init = p->referenced = true;
+        v->at_ptr = p, v->undefined = v->weak_undef = false;
+        if (!contains(prog_.roots, host)) prog_.roots.push_back(host);
+        any = true;
+    }
+    if (!any) return;
+    std::erase_if(prog_.globals, [](const Var* v) { return v && v->at_ptr; });
+    for (Var* g : prog_.globals)
+        if (g && !g->crelocs().empty())
+            for (Var::Reloc& r : g->relocs())
+                if (r.target && r.target->at_ptr) {
+                    const Var::Reloc& to = r.target->at_ptr->crelocs()[0];
+                    r.addend += to.addend, r.code = to.code, r.target = nullptr;
+                }
+}
+
 void Parser::resolve_asm_symbols(AsmFile& af) {
     struct Target {
         Func* fn = nullptr;
@@ -1685,6 +1729,8 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
             prog_.asm_undefs.push_back(interner().intern(name));
             if (c_name) prog_.asm_undefs.push_back(interner().intern(name.substr(1)));
         } else fatal(where, "assembly: '{}' is not defined: include its header in one of the C files", name);
+        if (t.var)
+            if (auto [host, at] = asm_label_of(t.var); host) t.fn = host, t.off += at, t.var = nullptr;
         if (t.var && t.var->undefined && !t.var->has_init && !t.var->weak_undef && !parse_setup.main_optional)
             fatal(where, "assembly: '{}' is declared but never defined", name);
         void* p = t.var ? static_cast<void*>(t.var) : t.c_fn ? static_cast<void*>(t.fn) : nullptr;

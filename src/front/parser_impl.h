@@ -3473,6 +3473,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     }
     void define_asm_functions();
     void define_asm_calls_by_id();
+    Pair<Func*, i64> asm_label_of(const Var* v);
+    void reach_asm_variables();
     Func* asm_variadic_stub(Func* f, SrcLoc loc);
     Func* asm_by_id_ = nullptr;
     // Functions defined by assembly but declared f(x, ...) or f(void), and their code; calls through a pointer of another
