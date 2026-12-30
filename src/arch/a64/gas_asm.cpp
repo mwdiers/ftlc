@@ -1570,8 +1570,9 @@ struct A64Gas {
             if (!asm_number(asm_trim(arg.substr(0, arg.find(','))), v) || v < 0 || v > (d == ".balign" ? 4096 : 12))
                 return fail("bad alignment in '" + String(d) + "'");
             usize a = d == ".balign" ? usize(v) : usize{1} << v;
-            if (a < 4) return;
             if (a & (a - 1)) return fail("alignment not a power of 2");
+            while (a && out.size() % min(a, usize{4})) out += '\0';
+            if (a < 4) return;
             max_align = max(max_align, a);
             while (out.size() % a) ins(0xD503201Fu);
             return;
