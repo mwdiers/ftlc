@@ -40,6 +40,16 @@ This compiles and runs it; an unchanged file is not compiled again. A file whose
 - FTLC can be extended: a [plugin](plugins.md) turns a data file, a query or a small language into C++ while
   your program builds. Worth knowing before you pick libraries.
 
+## Tools
+
+Tools come with each release and are installed beside `ftlc`, at its version:
+
+```sh
+ftlc install ts   # FTL TS (ftl-ts): a TypeScript compiler and type checker
+```
+
+`ftlc install` lists them; `ftlc upgrade` upgrades them with the compiler. See [tools](command-line.md#tools).
+
 ## Next
 
 - [Command line](command-line.md)
