@@ -75,6 +75,12 @@ Type* Parser::decayed_type(const Expr* e) {
     return e->ty->kind == TypeKind::Array ? ptr(e->ty->base) : e->ty->kind == TypeKind::Func ? ptr(e->ty) : e->ty;
 }
 
+bool Parser::same_result_kind(const Type* from, const Type* to) {
+    Type *a = from->base, *b = to->base;
+    if (abi_kind(a) != abi_kind(b)) return false;
+    return abi_kind(a) != 3 || (a->kind == TypeKind::Ref && b->kind == TypeKind::Ref) || same_type(a, b);
+}
+
 bool Parser::func_has_type(Func* f, Type* fty) {
     if (!same_signature(visible_func_type(f), fty) || (fty->nx && !f->is_noexcept)) return false;
     deduce_ret_now(f);
@@ -329,46 +335,35 @@ Expr* Parser::builtin_member_pointer() {
     if (toks_[k].kind != Tok::Ident) return nullptr;
     const Entry* ent = lookup(toks_[k].sym);
     bool vtpl = ent && ent->kind == EntryKind::Template && is_vector_template(static_cast<TemplateDef*>(ent->p));
-    bool str = ent && ent->kind == EntryKind::Type && static_cast<Type*>(ent->p)->is_string();
-    bool vec = vtpl || (ent && ent->kind == EntryKind::Type && static_cast<Type*>(ent->p)->is_vector());
-    return str || vec ? builtin_member_pointer_of(k + 1, ent, vtpl, str) : nullptr;
+    bool own = ent && ent->kind == EntryKind::Type && static_cast<Type*>(ent->p)->is_owning();
+    return own || vtpl ? builtin_member_pointer_of(k + 1, ent, vtpl) : nullptr;
 }
-Expr* Parser::builtin_member_pointer_of(usize k, const Entry* ent, bool vtpl, bool str) {
-    bool vbool = !str && (vtpl ? toks_[k + 1].kind == Tok::KwBool && toks_[k + 2].kind == Tok::Gt
-                               : static_cast<Type*>(ent->p)->base->kind == TypeKind::Bool);
+Expr* Parser::builtin_member_pointer_of(usize k, const Entry* ent, bool vtpl) {
+    usize lt = k;
     if (vtpl && (toks_[k].kind != Tok::Lt || !(k = angle_end(k)))) return nullptr;
     if (toks_[k].kind != Tok::ColonColon || toks_[k + 1].kind != Tok::Ident) return nullptr;
     if (toks_[k + 2].kind == Tok::LParen || toks_[k + 2].kind == Tok::ColonColon) return nullptr;
-    static const char* const both = "assign assign_range get_allocator at front back data begin cbegin end cend rbegin "
-                                    "crbegin rend crend empty size max_size reserve capacity shrink_to_fit clear insert "
-                                    "insert_range erase push_back pop_back append_range resize swap";
-    StringView nm = interner().name(toks_[k + 1].sym);
-    if (!in_list(nm, both)
-        && !in_list(nm, str ? "c_str length append replace replace_with_range copy resize_and_overwrite find rfind "
-                              "find_first_of find_first_not_of find_last_of find_last_not_of compare starts_with "
-                              "ends_with contains substr npos"
-                            : vbool ? "emplace emplace_back flip" : "emplace emplace_back")) {
-        SrcLoc at = toks_[k + 1].loc();
-        usize lt = pos_ + (toks_[pos_].sym == S_std ? 3 : 1);
+    Type* t = static_cast<Type*>(ent->p);
+    if (vtpl) {
+        auto* td = static_cast<TemplateDef*>(ent->p);
+        Override o(pos_, lt);
+        t = instantiate_class(td, template_args(td, parse_template_arg_list(td)));
+    }
+    u32 name = toks_[k + 1].sym;
+    SrcLoc at = toks_[k + 1].loc();
+    if (name == S_npos && t->is_string()) {
+        pos_ = k + 2;
+        Type* host = owning_host(string_type);
+        i64 i = host ? static_slot(host->sd, name, false) : -1;
+        Expr* v = i >= 0 ? var_ref(host->sd->statics[i].second, at) : static_member(t, name, at);
+        return cast(addr_of(v), ptr(Types::qual(ulong_type, Type::cv_const)));
+    }
+    StringView nm = interner().name(name);
+    if (nm.starts_with("__") || !owning_member_host(t, name)
+        || (nm == "flip" && (!t->is_vector() || t->base->kind != TypeKind::Bool))) {
         pos_ = k + 2;
         if (sfinae_fails()) return int_lit(0, int_type, at);
-        Type* t = static_cast<Type*>(ent->p);
-        if (vtpl) {
-            auto* td = static_cast<TemplateDef*>(ent->p);
-            Override o(pos_, lt);
-            t = instantiate_class(td, template_args(td, parse_template_arg_list(td)));
-        }
         fatal(at, "no member named '{}' in '{}'", nm, Types::display(t));
-    }
-    if (str && nm == "npos") {
-        pos_ = k + 2;
-        Var*& g = var_tmpl_objects_["string_npos"];
-        if (!g) {
-            g = new_global("__ftl_string_npos", Types::qual(ulong_type, Type::cv_const));
-            g->data().assign(8, 0xff);
-            g->has_init = g->is_const = g->ro_image = true;
-        }
-        return addr_of(var_ref(g, toks_[k + 1].loc()));
     }
     Token base = toks_[k + 1];
     auto tok = [&](Tok kind) {
@@ -886,6 +881,7 @@ Expr* Parser::closure_to_fn_ptr(Type* cls, Type* fty, SrcLoc loc) {
             Type* pt = v->ty->kind == TypeKind::Ref ? v->ty : t->params[i]->ty;
             v = v->ty->kind == TypeKind::Ref ? deref(v, loc) : v;
             if (cxx() && (pt->kind == TypeKind::Ref ? pt->copy_in || pt->rref : pt->is_class())) v = as_xvalue(v);
+            if (cxx() && pt->copy_in && v->kind == ExprKind::Deref) t->params[i]->prvalue = true;
             args.push_back(v);
         }
         usize tm = temps_.size();
@@ -1592,7 +1588,7 @@ bool Parser::build_fp_wide() {
 
 bool Parser::fp_served(Type* from, Type* to) {
     if (from->variadic || to->variadic) return false;
-    bool ok = from->params.size() == to->params.size() && abi_kind(from->base) == abi_kind(to->base);
+    bool ok = from->params.size() == to->params.size() && same_result_kind(from, to);
     for (usize i = 0; ok && i < from->params.size(); ++i)
         ok = abi_kind(from->params[i]) != 3 && abi_kind(from->params[i]) == abi_kind(to->params[i]);
     return ok || (fp_words(from) && fp_words(to));
@@ -1641,6 +1637,8 @@ bool Parser::build_fn_dispatchers() {
         String k = sig_key(t);
         for (const char* cv : {"~kv", "~k", "~v"})
             for (usize a; (a = k.find(cv)) != String::npos;) k.erase(a, std::strlen(cv));
+        for (usize a = 0; (a = k.find("__anon_struct@", a)) != String::npos; ++a)
+            if (usize b = k.find_first_not_of("0123456789", a + 14); b != String::npos && k[b] == '*') k.erase(a + 13, b - a - 13);
         return k;
     };
     UnorderedMap<String, Vec<String>> by_bare;
@@ -1654,7 +1652,7 @@ bool Parser::build_fn_dispatchers() {
         for (auto& [k, fs] : addr_taken_)
             if (auto f = find_if(fs, [](Func* f) { return !f->cls || f->is_static; }); f != fs.end())
                 by_bare[bare(visible_func_type(*f))].push_back(k);
-    changed |= build_fp_wide();
+    if (peek().kind == Tok::Eof) changed |= build_fp_wide();
     bool cands_checked = false;
     auto data_sigs = fp_to_data_ ? fp_cast_from_.find(String()) : fp_cast_from_.end();
     for (auto& [key, info] : fp_dispatchers_) {
@@ -1688,15 +1686,18 @@ bool Parser::build_fn_dispatchers() {
                 if (vt->variadic || (f->cls && !f->is_static)) continue;
                 usize n = vt->params.size(), m = info.fty->params.size();
                 bool ok = (info.noproto ? f->ty->params.size() == n : n == m)
-                    && abi_kind(vt->base) == abi_kind(info.fty->base);
+                    && same_result_kind(vt, info.fty);
                 for (usize i = 0; ok && i < n; ++i)
                     ok = abi_kind(vt->params[i]) != 3 && (i >= m || abi_kind(vt->params[i]) == abi_kind(info.fty->params[i]));
                 if (!ok && !info.noproto) ok = vt_key(vt) == sk;
                 if (ok) info.open_fns.push_back(f);
             }
             if (auto at = addr_taken_.find(sk); at != addr_taken_.end())
-                for (Func* f : at->second)
-                    if (f->cls && !f->is_static && !contains(info.open_fns, f)) info.open_fns.push_back(f);
+                for (Func* f : at->second) {
+                    auto first = c_view_first_.find(f);
+                    if (first != c_view_first_.end() ? !contains(info.open_fns, first->second) : f->cls && !f->is_static)
+                        if (!contains(info.open_fns, f)) info.open_fns.push_back(f);
+                }
         }
         Vec<Func*> with_bases;
         UnorderedMap<Func*, Vec<Type*>> via_base;
@@ -1862,8 +1863,11 @@ bool Parser::build_fn_dispatchers() {
             return (open || data_arms) && !(f->cls && !f->is_static) && (info.noproto || vt_key(visible_func_type(f)) != sk);
         };
         auto fitted = [&](Func* f, Vec<Expr*> a) {
-            return abi_result(call_func(f, unknown(f) ? std::move(a) : abi_args(f->ty->params, f->hidden, a, loc), loc),
-                              info.fty->base, loc);
+            Expr* c = call_func(f, unknown(f) ? std::move(a) : abi_args(f->ty->params, f->hidden, a, loc), loc);
+            Type* want = info.fty->base;
+            if (want->kind == TypeKind::Ref && f->ty->base->kind == TypeKind::Ref)
+                return un(ExprKind::Deref, want->base, cast(addr_of(c), ptr(want->base)));
+            return abi_result(c, want, loc);
         };
         auto target_call = [&](Func* f, Func* in, bool convert) {
             if (convert) {
@@ -1892,6 +1896,13 @@ bool Parser::build_fn_dispatchers() {
         bool wide = (open || (data_other && info.fty->variadic)) && !info.noproto && !info.wrapper && !(open ? fp_wide_fns_ : fp_data_fns_).empty()
             && fp_words(info.fty);
         auto no_function = [&](Stmt* to) {
+            if (!info.wrapper) {
+                Stmt* null = mk_stmt(StmtKind::If, loc);
+                null->expr = bin(ExprKind::Eq, int_type, cast(var_node(fn_->params[d->fp_id], long_type, loc), long_type),
+                                 int_lit(0, long_type, loc));
+                null->body = expr_stmt(call_func(runtime_func("__ftl_null_call"), {}, loc), loc);
+                to->list().push_back(null);
+            }
             if (raw_fn && !wide) return returned(to, fp_raw_call(raw_fn, fn_, info.fty->base, loc));
             if (wide) {
                 if (raw_fn) to->list().push_back(fp_raw_test(raw_fn, fn_, info.fty->base, loc));
