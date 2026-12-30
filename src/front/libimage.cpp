@@ -2421,6 +2421,7 @@ struct Filter {
             }
         for (const String& h : lx.includes) {
             if (!h.starts_with("linux/")) continue;
+            // spelling-exempt: linux/neighbour.h is the name of a Linux kernel header.
             bool netlink = h == "linux/netlink.h" || h == "linux/neighbour.h" || h == "linux/genetlink.h";
             StringView names = h == "linux/rtnetlink.h" ? " nlmsghdr rtattr rtmsg rtnexthop tcmsg ifinfomsg ifaddrmsg "
                              : h == "linux/if_link.h"   ? " nlmsghdr rtattr ifinfomsg "
