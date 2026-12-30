@@ -383,4 +383,97 @@ bool reassociate_by_height(Function& f) {
     return changed;
 }
 
+// Whether `v` goes into `x`; a search that takes too long counts as yes.
+static bool goes_into(const Inst* v, const Inst* x, int& budget) {
+    if (x == v || --budget < 0) return true;
+    if (x->op == Op::Phi || x->op == Op::Load || x->op == Op::Call) return false;
+    return any_of(x->ops, [&](const Inst* o) { return goes_into(v, o, budget); });
+}
+
+// A sum of three values with a subtraction in it: the value that is ready last is added or subtracted last.
+// `a + (b - c)` becomes `(a + b) - c` when `c` takes longest; sums without a subtraction are the pass above.
+bool subtract_late_values_last(Function& f) {
+    auto sum = [](const Inst* i) {
+        return (i->op == Op::Add || i->op == Op::Sub) && (i->ty == Ty::I32 || (i->ty == Ty::I64 && i->int_addr))
+            && !i->ops[0]->is_const() && !i->ops[1]->is_const();
+    };
+    auto part = [&](const Inst* v, const Inst* n) {
+        return sum(n) && n->ty == v->ty && n->block == v->block && !n->dead && (v->op == Op::Sub || n->op == Op::Sub);
+    };
+    auto candidate = [&](const Inst* v) { return sum(v) && (part(v, v->ops[0]) || part(v, v->ops[1])); };
+    if (!any_inst(f, candidate)) return false;
+    compute_rpo(f);
+    Scratch<Vec<u32>> uses;
+    Scratch<Vec<Inst*>> user;
+    count_operand_uses(f, uses, user);
+    Scratch<Vec<i32>> height;
+    height.assign(usize(f.next_id), 0);
+    auto latency = [](const Inst* i) {
+        switch (i->op) {
+            case Op::Phi:
+            case Op::Const: return 0;
+            case Op::Load: return 4;
+            case Op::Mul: return 3;
+            case Op::Call: return 5;
+            default: return 1;
+        }
+    };
+    // A total that a loop adds to keeps its short way round; a comparison may become part of the instruction that adds it.
+    auto stays = [](const Inst* v, const Inst* l) {
+        int budget = 32;
+        return l->is_const() || is_compare(l->op) || (l->op == Op::ZExt && is_compare(l->ops[0]->op))
+            || (l->op == Op::Phi && loop_header(l->block)
+                && any_of(l->ops, [&](const Inst* o) { return goes_into(v, o, budget); }));
+    };
+    struct Term {
+        Inst* v;
+        bool minus;
+        i32 height;
+    };
+    bool changed = false;
+    for (Block* b : f.blocks) {
+        // The processor runs ahead past a branch: what the only block before this one computes may still be under way.
+        const Block* before = b->preds.size() == 1 && b->preds[0]->rpo < b->rpo ? b->preds[0] : nullptr;
+        for (usize at = 0; at < b->insts.size(); ++at) {
+            Inst* v = b->insts[at];
+            if (v->dead) continue;
+            auto ready = [&](const Inst* o) { return o->block == b || o->block == before ? height[o->id] : 0; };
+            i32 h = 0;
+            if (v->op != Op::Phi)
+                for (const Inst* o : v->ops) h = max(h, ready(o));
+            height[v->id] = h + latency(v);
+            if (!candidate(v)) continue;
+            for (int side = 0; side < 2; ++side) {
+                Inst* n = v->ops[side];
+                Inst* o = v->ops[1 - side];
+                if (!part(v, n) || uses[n->id] != 1) continue;
+                bool minus = side == 1 && v->op == Op::Sub;
+                Term t[3] = {{n->ops[0], minus, ready(n->ops[0])},
+                             {n->ops[1], minus != (n->op == Op::Sub), ready(n->ops[1])},
+                             {o, side == 0 && v->op == Op::Sub, ready(o)}};
+                if (any_of(t, [&](const Term& x) { return stays(v, x.v); })) continue;
+                int last = t[1].height > t[0].height ? 1 : 0;
+                if (t[last].height <= t[2].height) continue;
+                swap(t[last], t[2]);
+                i32 first = max(t[0].height, t[1].height) + 1, now = max(first, t[2].height) + 1;
+                if (now >= height[v->id]) continue;
+                // Two values that are both subtracted are added up and subtracted from the last one.
+                bool both = t[0].minus && t[1].minus;
+                if (t[0].minus && !both) swap(t[0], t[1]);
+                Inst* rest = IRBuilder(f).at(b, at).make(t[0].minus == t[1].minus ? Op::Add : Op::Sub, v->ty, {t[0].v, t[1].v});
+                rest->int_addr = v->int_addr;
+                truncate_operands(n, 0), kill(n);
+                set_form(v, both || t[2].minus ? Op::Sub : Op::Add, {both ? t[2].v : rest, both ? rest : t[2].v});
+                v->drop_ub_flags();
+                height.resize(usize(f.next_id), 0), uses.resize(usize(f.next_id), 0);
+                height[rest->id] = first, uses[rest->id] = 1, height[v->id] = now;
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) drop_dead(f);
+    return changed;
+}
+
 }
