@@ -1413,7 +1413,11 @@ class NeonLoops {
         int lanes = !results_.empty() ? int(max(i64{16} / narrowest, min(i64{16}, i64{32} / narrowest)))
             : int(narrowest == 1 ? 16 : 32 / narrowest);
         const bool extremes = !stores && !results_.empty() && std::ranges::all_of(results_, [](const Result& r) { return r.op == Op::Select; });
+        // Short sums wait for the previous one, so more of them at a time are faster.
+        const bool sums = !stores && narrowest >= 4 && unroll_ == 1 && blocks_.size() == 1 && results_.size() == 1 && results_[0].op != Op::Select
+            && none_of(b->insts, [](const Inst* i) { return i->op == Op::Mul; });
         if (extremes) lanes = 16;
+        else if (sums) lanes = int(64 / narrowest);
         if (lanes < unroll_) return false;
         i64 trips = constant_trips() * unroll_; // in lanes
         while (trips > 0 && trips < lanes && lanes > max(4, unroll_)) lanes /= 2;

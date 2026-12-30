@@ -711,6 +711,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
             number_dominators(f_);
             compute_loop_depth(f_);
             f_.blocks = std::move(layout);
+            auto rare = [](const Block* b) {
+                return b->cold || (b->hint_cold && b->loop_depth > 0) || (!b->insts.empty() && b->insts.back()->op == Op::Unreachable);
+            };
+            std::stable_partition(f_.blocks.begin() + 1, f_.blocks.end(), [&](const Block* b) {
+                return !rare(b) && !(b->insts.size() == 1 && b->preds.size() == 1 && b->insts[0]->op == Op::Br && rare(b->preds[0]));
+            });
         }
         number_blocks(f_);
         place_call_hi_insts(f_);
@@ -757,6 +763,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
             auto [bj, oj] = split_address(j->ops[0]);
             return bi == bj && max(oi, oj) - min(oi, oj) == w && (bi->op == Op::Alloca || pair_reach(min(oi, oj), w));
         };
+        auto mixed_update = [&](const Vec<Inst*>& v, usize k, usize q) {
+            auto a = split_address(v[k]->ops[0]), b = split_address(v[q]->ops[0]);
+            bool wa = false, wb = false;
+            for (usize t = k + 1; t < v.size() && t <= q + reach; ++t) {
+                if (v[t]->op != Op::Store || v[t]->dead) continue;
+                auto addr = split_address(v[t]->ops[0]);
+                wa |= addr == a;
+                wb |= addr == b;
+            }
+            return wa != wb;
+        };
         Vec<u8> taken;
         for (Block* b : f_.blocks) {
             Vec<Inst*>& v = b->insts;
@@ -777,6 +794,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         bool ok = true;
                         for (usize z = k + 1; load && z < q; ++z) ok = ok && (v[z]->op != Op::Store || split_apart(j, v[z]));
                         if (!ok) break;
+                        if (load && n > 1 && b->loop_depth && mixed_update(v, k, q)) continue;
                         taken[k] = taken[q] = 1;
                         if (n <= 1) break;
                         moved = true;
@@ -1452,7 +1470,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
         else if ((op == Op::Uge || op == Op::Ult) && v != 0) --v;
         return v;
     }
-    // Whether loads and stores alone use the address a, with an offset that fits into them but not into an addition.
     bool far_offset(const Inst* a, i64 off) const {
         auto users = uses_[a->id];
         return a->ty == Ty::I64 && off >= 4096 && !users.empty() && std::ranges::all_of(users, [&](const Inst* u) {
@@ -4668,9 +4685,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     else if (u32 r = F(x, FS0); d != r) a_.ins(fp_unary(FpUnary::Mov, 1, d, r));
                     return done(i, d);
                 } else {
-                    u32 d = D(i, S0);
-                    if (i32 l = loc_of(x); l >= V) a_.ins(fmov_to_gpr(1, d, u32(l - V)));
-                    else if (u32 r = R(x, S0); d != r) a_.ins(mov_reg(1, d, r));
+                    u32 d = D(i, S0), wide = x->ty != Ty::F32;
+                    if (i32 l = loc_of(x); l >= V) a_.ins(fmov_to_gpr(wide, d, u32(l - V)));
+                    else if (u32 r = R(x, S0); d != r || !wide) a_.ins(mov_reg(wide, d, r));
                     return done(i, d);
                 }
             default: fatal("internal: a64: cannot generate code for '{}' (in {})", op_name(i->op), codegen_fn);
@@ -5406,8 +5423,6 @@ Executable::CodeFacts Executable::code_facts(const IR::Function& f) {
     return {u32(static_cast<const FuncCode*>(f.code)->a.pos()), 0, 0};
 }
 
-// On Apple's cores a round of a loop takes at least two cycles if it crosses a 4 KB boundary, enough for 16 simple instructions.
-// This counts the short loops that would cross one with the code at this address.
 static u32 split_loops(const Vec<u32>& code, u64 addr) {
     constexpr u64 page = 4096, short_loop = 128;
     const u64 end = addr + code.size() * 4;

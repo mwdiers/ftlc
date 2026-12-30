@@ -435,7 +435,6 @@ long __ftl_class_size(long c) {
 __thread char* __ftl_big_cache[2];
 #define __FTL_BIG_KEEP (8388608L - 16)
 long __ftl_big_size(char* b) { return b ? __FTL_SIZE(*(long*)(b - 16)) : 0; }
-// Big blocks that one thread freed and another may take: without them a thread that only allocates never reuses memory.
 #define __FTL_BIG_SHARED 4
 char* __ftl_big_shared[__FTL_BIG_SHARED];
 unsigned __ftl_big_turn;
@@ -454,7 +453,7 @@ __attribute__((noinline)) char* __ftl_big_take(long n) {
 __attribute__((noinline)) void __ftl_big_give(char* b) {
   for (int k = 0; k < __FTL_BIG_SHARED; k++)
     if (!__FTL_LOADP(&__ftl_big_shared[k]) && __FTL_CASP(&__ftl_big_shared[k], 0, (long)b) == 0) return;
-  b = (char*)__FTL_XCHGP(&__ftl_big_shared[__ftl_big_turn++ % __FTL_BIG_SHARED], (long)b);
+  b = (char*)__FTL_XCHGP(&__ftl_big_shared[(unsigned)__FTL_XADD4(&__ftl_big_turn, 1) % __FTL_BIG_SHARED], (long)b);
   if (b) __ftl_big_unmap(b);
 }
 __attribute__((noinline)) void* __ftl_malloc_slow(unsigned long n) {
@@ -772,6 +771,10 @@ unsigned long malloc_usable_size(void* p) {
   if ((w >> 48) == 254) return (unsigned long)(__FTL_SIZE(*(long*)((char*)p - sz - 16)) - sz);
   return (unsigned long)sz;
 }
+#if defined(__linux__)
+int mallopt(int option, int value) { return 1; }
+int malloc_trim(unsigned long pad) { return 0; }
+#endif
 void* calloc(unsigned long n, unsigned long m) {
   unsigned long t = n * m;
   if ((m && t / m != n) || t > 0x7fffffffffffUL) { errno = 12; return 0; }

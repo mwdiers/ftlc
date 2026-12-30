@@ -230,7 +230,7 @@ usize text_start(const LinkImage& img) {
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const u64 image_base = img.pie ? 0 : fixed_image_base;
     const StartFixups need = start_fixups(img, m);
-    const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
+    [[maybe_unused]] const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
     usize text_off = text_start(img);
     usize text_end = text_off + img.code_size;
     const u64 segment_align = img.pie ? need.image_align() : page;

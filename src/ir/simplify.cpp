@@ -290,7 +290,6 @@ static bool known_non_zero(const Inst* v, int depth = 0) {
     return false;
 }
 
-// The bound m of the unsigned value x, lowered by what the comparison c says about x where it has the given result.
 static u64 known_umax_if(const Inst* c, bool holds, const Inst* x, u64 m) {
     if (!is_int_compare(c->op) || !c->ops[1]->is_const() || (x->ty != Ty::I32 && x->ty != Ty::I64)) return m;
     const Inst* y = c->ops[0];
@@ -399,7 +398,7 @@ static bool byte_perm(const Inst* v, int nb, int depth, BytePerm& out) {
         for (int j = 0; j < nb; ++j) out.src[j] = i8(j);
         return true;
     };
-    if (depth >= 6 || v->ops.empty() || v->ty != (nb == 8 ? Ty::I64 : Ty::I32)) return as_leaf();
+    if (depth >= nb + 2 || v->ops.empty() || v->ty != (nb == 8 ? Ty::I64 : Ty::I32)) return as_leaf();
     auto sh = [&](int& bytes) {
         if (!v->ops[1]->is_const()) return false;
         i64 c = v->ops[1]->imm;
@@ -1753,6 +1752,14 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                 changed = replaced(rep, i, i->ops[0]->ops[0]);
                 continue;
             }
+            if (i->op == Op::Trunc && i->ty == Ty::I32 && i->ops[0]->op == Op::Ctz && i->ops[0]->imm == 0
+                && i->ops[0]->ops[0]->op == Op::ZExt && i->ops[0]->ops[0]->ops[0]->ty == Ty::I32) {
+                i->set_op(Op::Ctz);
+                set_imm(i, 0);
+                set_operands(i, {i->ops[0]->ops[0]->ops[0]});
+                changed = true;
+                continue;
+            }
             if (((i->op == Op::Shr && i->ops[1]->is_const()) || i->op == Op::Trunc)
                 && peel_demanded_operands(f, b, k, i, rep, nuses)) {
                 changed = true;
@@ -1943,6 +1950,18 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     || (i->op == Op::FExt && i->ops[0]->op == Op::FTrunc && is_float_exact(i->ops[0]->ops[0], 0))) {
                     changed = replaced(rep, i, i->ops[0]->ops[0]);
                     continue;
+                }
+                if (Inst* s = i->ops[0]; i->op == Op::Bitcast && i->ty == Ty::F64 && s->op == Op::Select
+                    && s->ops[1]->op == Op::Bitcast && s->ops[2]->op == Op::Bitcast
+                    && (s->ops[0]->op == Op::FLt || s->ops[0]->op == Op::FGt)) {
+                    Inst *c = s->ops[0], *x = s->ops[1]->ops[0], *y = s->ops[2]->ops[0];
+                    bool same = c->ops[0] == x && c->ops[1] == y;
+                    if (same || (c->ops[0] == y && c->ops[1] == x)) {
+                        i->set_op((c->op == Op::FLt) == same ? Op::FMin : Op::FMax);
+                        set_operands(i, {x, y});
+                        changed = true;
+                        continue;
+                    }
                 }
                 if (i->op == Op::FNeg && i->ops[0]->op == Op::FNeg) {
                     changed = replaced(rep, i, i->ops[0]->ops[0]);
@@ -2312,10 +2331,13 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     bool is_or = i->op == Op::Or;
                     Inst* p = i->ops[0];
                     Inst* q = i->ops[1];
+                    const bool uns = min(p->op, q->op) >= Op::Ult && max(p->op, q->op) <= Op::Uge;
                     auto bound = [&](Inst* c, bool lower, i64* v) {
                         if (!c->ops[1]->is_const()) return false;
                         i64 k = c->ops[1]->imm;
                         Op o = is_or ? inverted_compare(c->op) : c->op;
+                        if (uns && (k <= 0 || k >= INT32_MAX)) return false;
+                        if (uns) o = Op(int(o) - int(Op::Ult) + int(Op::Slt));
                         if (lower && o == Op::Sge) return *v = k, true;
                         if (lower && o == Op::Sgt && k != INT64_MAX) return *v = k + 1, true;
                         if (!lower && o == Op::Sle) return *v = k, true;
@@ -2587,10 +2609,12 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     changed = true;
                     continue;
                 }
-                if (i->op == Op::Mul && x->op == Op::Shl && x->ty == i->ty && x->ops[1]->is_const() && x->ops[1]->imm > 0
-                    && x->ops[1]->imm < (i->ty == Ty::I64 ? 64 : 32) && !is_pow2(c)) {
+                if (i->op == Op::Mul && x->ty == i->ty && !is_pow2(c)
+                    && ((x->op == Op::Mul && x->ops[1]->is_const())
+                        || (x->op == Op::Shl && x->ops[1]->is_const() && x->ops[1]->imm > 0
+                            && x->ops[1]->imm < (i->ty == Ty::I64 ? 64 : 32)))) {
                     if (single_use(x)) {
-                        i64 m = i64(u64(c) << x->ops[1]->imm);
+                        i64 m = i64(x->op == Op::Mul ? u64(c) * u64(x->ops[1]->imm) : u64(c) << x->ops[1]->imm);
                         i->nsw = false;
                         set_operands(i, {x->ops[0], IRBuilder(f).at(b, k).constant(i->ty, m)});
                         if (usize(x->ops[0]->id) < nuses.size()) ++nuses[x->ops[0]->id];
@@ -2825,11 +2849,6 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                                && (n->ops[0]->op == Op::Ctz || n->ops[0]->op == Op::Clz) && n->ops[0]->ops[0] == x) {
                         set_imm(n->ops[0], 1);
                         scan = n;
-                    } else if (n->op == Op::Trunc && i->ty == Ty::I32 && x->ty == Ty::I32 && z->imm == 32
-                               && n->ops[0]->op == Op::Ctz && n->ops[0]->ops[0]->op == Op::ZExt
-                               && n->ops[0]->ops[0]->ops[0] == x) {
-                        scan = IRBuilder(f).at(b, k).make(Op::Ctz, Ty::I32, {x});
-                        set_imm(scan, 1);
                     }
                     if (scan) {
                         changed = replaced(rep, i, scan);
