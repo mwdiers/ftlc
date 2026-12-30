@@ -4975,7 +4975,13 @@ struct Preprocessor {
         }
         next_rank(in[0].line);
     }
+    void note_neon() {
+        if (!lex_options.cxx || !macros.contains(S___ftl_arm_neon_h)) return;
+        if (lx.neon_units.size() <= unit_at) lx.neon_units.resize(unit_at + 1);
+        lx.neon_units[unit_at] = 1;
+    }
     void end_unit() {
+        note_neon();
         if (!open_ifs.empty()) end_of_input_in_group(open_ifs.back());
         restore(unit_saved);
         next_counter = 0, pushed_macros.clear(), user_macros.clear(), poisoned.clear();
@@ -5096,6 +5102,7 @@ struct Preprocessor {
         if (apart) return run_units_apart();
         do run_files();
         while (next_unit());
+        if (!program_files || program_files->units.empty()) note_neon();
         if (!open_ifs.empty()) end_of_input_in_group(open_ifs.back());
         if (marks && use_filter) note_output(dst->size(), 0);
         else marks = nullptr;
