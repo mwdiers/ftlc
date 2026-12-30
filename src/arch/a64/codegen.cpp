@@ -4465,6 +4465,42 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
             a.ins(w);
         return true;
     }
+    if (n == "__ftl_fnptr_raw_wide") {
+        for (u32 w : {0xF140401Fu, 0x54000323u, 0xA9BF7BFDu, 0x910003FDu, 0xD10103FFu, 0xAA0003F0u, 0xA941ABA9u, 0xA9002BE9u,
+                      0xA942ABA9u, 0xA9012BE9u, 0xA943ABA9u, 0xA9022BE9u, 0xF94027A9u, 0xF9001BE9u, 0xAA0103E0u, 0xAA0203E1u,
+                      0xAA0303E2u, 0xAA0403E3u, 0xAA0503E4u, 0xAA0603E5u, 0xAA0703E6u, 0xF9400BA7u, 0xD63F0200u, 0x910003BFu,
+                      0xA8C17BFDu, 0xD65F03C0u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
+            a.ins(w);
+        return true;
+    }
+    if (n == "__ftl_glibc_bridge_call") {
+        a.ins(br(4));
+        return true;
+    }
+    if (n == "__ftl_glibc_bridge_entry") {
+        a.ins(0x10000040u);
+        a.ins(ret());
+        a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+        a.ins(mov_sp(FP, SP));
+        if (Function* g = find_function(m, "__ftl_glibc_bridge_thread_main")) emit_call(out, g);
+        a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
+        a.ins(ret());
+        return true;
+    }
+    if (n == "__ftl_glibc_bridge_main_entry") {
+        a.ins(0x10000040u);
+        a.ins(ret());
+        a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+        a.ins(mov_sp(FP, SP));
+        if (m.main) emit_call(out, m.main);
+        a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
+        a.ins(ret());
+        return true;
+    }
+    if (n == "__ftl_glibc_bridge_start_main") {
+        for (u32 w : {0xAA0303F0u, 0xAA1F03E3u, 0xAA1F03E4u, 0xAA1F03E5u, 0x910003E6u, 0xD61F0200u}) a.ins(w);
+        return true;
+    }
     if (!target_os_macos && (n == "__ftl_clone" || n == "__ftl_spawn_clone")) {
         a.ins(mov_reg(1, T0, 5));
         a.ins(mov_reg(1, T1, 3));
@@ -4582,6 +4618,7 @@ void Executable::begin(IR::Module& m) {
     tls_bound = 64;
     for (const IR::Global& g : m.globals)
         if (g.tls) tls_bound += u64{g.size} + g.align;
+    if (glibc_bridge) tls_bound = ~u64{0};
     if (!a64_lse) {
         IR::Global lse;
         lse.name = "__ftl_lse", lse.size = 4, lse.align = 4;
@@ -4590,11 +4627,12 @@ void Executable::begin(IR::Module& m) {
     }
     if constexpr (target_os_macos) {
         for (u32 k = 0; k < 3; ++k) a.ins(mov_reg(1, 19 + k, k));
-    } else {
+    } else if (!glibc_bridge) {
         mov_addr(a, s_->entry.data, T0, s_->tcb, false, false);
         if (opts_.pie) a.ins(ldst_uimm(3, 0, false, T0, T0, 0));
         a.ins(msr_tpidr(T0));
     }
+    if (glibc_bridge) a.ins(mov_reg(1, 21, 0));
     a.ins(movz(1, FP, 0));
     a.ins(movz(1, LR, 0));
     if constexpr (!target_os_macos) {
@@ -4626,7 +4664,10 @@ void Executable::begin(IR::Module& m) {
         mov_addr(a, s_->entry.data, T0, lse_global, false, false);
         a.ins(ldst_uimm(2, 0, false, 5, T0, 0));
     }
-    emit_call(s_->entry, m.main);
+    if (Function* f = find_function(m, "__ftl_glibc_bridge_start"); f && glibc_bridge) {
+        a.ins(mov_reg(1, 2, 21));
+        emit_call(s_->entry, f);
+    } else emit_call(s_->entry, m.main);
     if (exit_fn) emit_call(s_->entry, exit_fn);
     a.ins(brk0());
 }
@@ -4699,6 +4740,12 @@ void Executable::write(const char* path) {
         add(base, fc.data, fc.calls, m.funcs[k]);
         for (auto [at, to] : fc.code_words)
             link.relocs.push_back({u32(base + at), RelocKind::Abs32Code, false, -1, i64(base + to)});
+    }
+    for (const auto& [address, f] : m.callbacks) {
+        address->text_pos = i64(text.size() * 4);
+        for (u32 w : {0x10000040u, 0xD65F03C0u}) text.push_back(w);
+        link.relocs.push_back({u32(text.size() * 4), RelocKind::A64Call26, false, -1, 0, f});
+        text.push_back(b(0));
     }
     if (!target_os_macos && opts_.pie) {
         StartFixups need = start_fixups(link, m);
