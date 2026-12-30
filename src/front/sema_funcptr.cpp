@@ -961,10 +961,10 @@ bool Parser::scalar_signature(const Type* f) {
     auto scalar = [](Type* x) { return x->is_arith() || x->is_enum || x->kind == TypeKind::Ptr; };
     return (f->base->kind == TypeKind::Void || scalar(f->base)) && std::ranges::all_of(f->params, scalar);
 }
-bool Parser::alias_thunk(Func* af, Func* tf, bool any_type) {
+bool Parser::alias_thunk(Func* af, Func* tf, bool any_type, bool members) {
     Type* at = af->ty;
     Type* tt = tf->ty;
-    if ((!any_type && !alias_retyped(at, tt)) || af->cls || tf->cls) return false;
+    if ((!any_type && !alias_retyped(at, tt)) || (!members && (af->cls || tf->cls))) return false;
     if (!scalar_signature(at) || !scalar_signature(tt)) return false;
     SrcLoc loc = af->loc;
     af->params.clear();
