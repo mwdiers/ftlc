@@ -1278,8 +1278,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                         else if (t[k - 1].kind == Tok::LBrack && --d == 0) break;
                     if (--k > from && t[k - 1].kind == Tok::Ident) decl = &t[k - 1];
                 }
-                if (decl && interner().name(decl->sym) != label)
-                    lx.asm_labels[u64{decl->sym} << 32 | decl->line] = interner().intern(label);
+                StringView symbol = label;
+                if (target_os_macos && symbol.starts_with('_')) symbol.remove_prefix(1); // C's `f` is `_f` there
+                if (decl && interner().name(decl->sym) != symbol)
+                    lx.asm_labels[u64{decl->sym} << 32 | decl->line] = interner().intern(symbol);
                 if (prev.kind == Tok::Ident) {
                     for (usize k = w; k > from; --k) {
                         Tok kd = t[k - 1].kind;
