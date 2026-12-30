@@ -12,6 +12,9 @@ typedef double double_t;
 using float16_t = _Float16;
 using bfloat16_t = __bf16;
 using float128_t = _Float128;
+using __ftl_std_float32_t = _Float32; // what std::float32_t names, see Parser::lookup_q
+using __ftl_std_float64_t = _Float64;
+//@section !arm_neon.h stdfloat cmath math.h
 using float32_t = _Float32;
 using float64_t = _Float64;
 //@section cmath math.h
