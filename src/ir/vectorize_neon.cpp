@@ -1525,13 +1525,21 @@ class NeonLoops {
     }
     struct Apart { // to be tested before the loop
         const Inst *store, *other; // the one with the lowest address, of several with the same base
-        Sum at;                    // the other's address
+        Sum from, at;              // their addresses
         bool ahead;                // enough if the other starts at or after the store
         bool fixed;                // the other stays where it is
         i64 more = 0;              // the others that this stands for reach so many bytes further
     };
     Vec<Apart> apart_;
     bool keep_apart(const Inst* st, const Inst* o, Sum at, bool ahead, bool fixed) {
+        Sum from;
+        add_terms(st->ops[0], 1, &from);
+        for (const Apart& a : apart_) { // the same two arrays, seen from the other one's store
+            const i64 d = from.c - a.at.c;
+            if (!fixed && !a.fixed && !a.ahead && a.store->mem == o->mem && a.other->mem == st->mem && a.from == at && a.from.c == at.c
+                && a.at == from && d >= 0 && d <= a.more)
+                return true;
+        }
         for (Apart& a : apart_) {
             if (a.store != st || a.fixed != fixed || a.other->mem != o->mem || !(a.at == at)) continue;
             const i64 d = at.c - a.at.c;
@@ -1541,7 +1549,7 @@ class NeonLoops {
             if (d < 0) a.other = o, a.at = std::move(at);
             return true;
         }
-        apart_.push_back({st, o, std::move(at), ahead, fixed});
+        apart_.push_back({st, o, std::move(from), std::move(at), ahead, fixed});
         return apart_.size() <= 6;
     }
     // Whether a load of unrolled code, d bytes from the first store of a group, still reads what it did.
