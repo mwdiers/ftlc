@@ -1019,6 +1019,31 @@ Var* Parser::asm_named_var(u32 sym, Type* ty, bool tls, bool is_const, SrcLoc lo
     return outer_var(label, 0, ty, tls, is_const, loc, true);
 }
 
+// The C library's function of this name, also if no file spells the name.
+Func* Parser::library_function(u32 name, Type* ty) {
+    StringView n = interner().name(name);
+    for (int tries = 0; tries < 2; ++tries) {
+        if (tries && !(lx_.lib_load && demand_records(name))) break;
+        if (Func* r = runtime_func(n); r && r->c_runtime) return r;
+        const Entry* e = lookup_in(0, name, false); // C++ may have overloads of it
+        Func *c = nullptr, *same = nullptr;
+        for (Func* r = e && e->kind == EntryKind::Func ? static_cast<Func*>(e->p) : nullptr; r; r = r->next_overload)
+            if (r->runtime && !r->ns) {
+                if (r->c_runtime && !c) c = r;
+                if (!r->c_runtime && same_type(r->ty, ty)) same = r;
+            }
+        if (c || same) return c ? c : same;
+    }
+    if (!cxx()) return nullptr;
+    // These are no functions in C++, where the compiler knows them.
+    if (n == "printf") return rt(HookId::rt_printf);
+    if (n == "scanf") return rt(HookId::rt_scanf);
+    if (n == "abs") return library_function(interner().intern("labs"), ty);
+    if (n == "fabs" || n == "fmax" || n == "fmin")
+        return library_function(interner().intern("__ftl_fn_" + String(n)), ty);
+    return nullptr;
+}
+
 // Functions declared with an `__asm__` name, and C functions declared under a name that another one has from `__asm__`,
 // are the functions that define the name, or the C library's if no file does.
 void Parser::link_asm_names() {
@@ -1038,18 +1063,7 @@ void Parser::link_asm_names() {
         if (defined(f) || f->link || f->runtime || !(f->referenced || f->address_used)) return;
         auto it = defs.find(name);
         Func* to = it != defs.end() ? it->second : nullptr;
-        if (!to && library && !asm_funcs_.contains(name)) {
-            for (int tries = 0; tries < 2 && !to; ++tries) {
-                if (tries && !(lx_.lib_load && demand_records(name))) break; // no file spells the name
-                if (Func* r = runtime_func(interner().name(name)); r && r->c_runtime) to = r;
-                const Entry* e = to ? nullptr : lookup_in(0, name, false); // C++ may have overloads of it
-                for (Func* r = e && e->kind == EntryKind::Func ? static_cast<Func*>(e->p) : nullptr; r; r = r->next_overload)
-                    if (r->runtime && !r->ns && (r->c_runtime ? !to : same_type(r->ty, f->ty))) to = r;
-            }
-            StringView n = interner().name(name); // C++ has no functions for these
-            if (!to && (n == "printf" || n == "scanf")) to = rt(n == "printf" ? HookId::rt_printf : HookId::rt_scanf);
-            if (!to && n == "abs") to = runtime_func("labs");
-        }
+        if (!to && library && !asm_funcs_.contains(name)) to = library_function(name, f->ty);
         if (!to || to == f || alias_thunk(f, to, false, true)) return;
         if (to->runtime ? same_type(f->ty, to->ty) : f->ty->params.size() == to->ty->params.size()) use(to), f->link = to;
     };

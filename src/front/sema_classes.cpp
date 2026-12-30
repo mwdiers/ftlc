@@ -2872,7 +2872,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             }
         }
         if (is_ident(S_operator) && (is_type_start(1) || peek(1).kind == Tok::KwBool || decltype_auto_at(1))) {
-            next();
+            SrcLoc name_at = next().loc();
             DeclSpec cds;
             Type* to = conversion_type_id(&cds);
             u32 n = conversion_name(to, cds);
@@ -2883,6 +2883,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             bool xobj = explicit_this_ && !params.empty() && params[0] == explicit_this_;
             explicit_this_ = nullptr;
             Func* f = make_method(st, n, fty, params, xobj);
+            name_member(f, n, name_at);
             declaration_attrs(f, member_from);
             f->strict_noexcept = last_noexcept_strict_ && !in_runtime();
             if (!in_runtime()) f->constexpr_kind = is_consteval ? 3 : is_constexpr ? 2 : 1;

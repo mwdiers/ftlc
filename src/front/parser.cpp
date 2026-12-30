@@ -64,7 +64,7 @@ Program Parser::run() {
         if (Func* f = prog_.funcs[i]; !f->body && !f->runtime && !f->link && !f->cls
             && (f->referenced || f->address_used)
             && (f->extern_c || (unit_langs_ ? f->c_linkage == 1 : !cxx())))
-            if (Func* r = runtime_func(interner().name(plain_name(f->name))); r && r != f && r->c_runtime
+            if (Func* r = library_function(plain_name(f->name), f->ty); r && r != f
                 && none_of(prog_.funcs, [&](const Func* d) {
                        return d->body && !d->runtime
                            && (d->name == f->name || (d->extern_c && plain_name(d->name) == plain_name(f->name)));
@@ -641,6 +641,58 @@ static void drop_foreign_attributes(Vec<Token>& t, usize from, usize to, bool cx
         if (ours && a.size() != full.size() && t[n].kind == Tok::Ident) t[n].sym = interner().intern(a);
         drop(k, ours ? n : e);
     }
+}
+
+// The end of a function's parameters, if the declaration goes on after them with `const`, `noexcept`, `&` or `-> type`.
+template <class Tokens>
+static usize params_end(const Tokens& t, usize from, usize w) {
+    usize end = w;
+    int d = 0;
+    for (usize k = w; k > from; --k) {
+        Tok x = t[k - 1].kind;
+        if (x == Tok::RParen || x == Tok::RBrack) ++d;
+        else if ((x == Tok::LParen || x == Tok::LBrack) && --d < 0) break;
+        else if (x == Tok::Semi || x == Tok::LBrace || x == Tok::RBrace) break;
+        else if (x == Tok::Arrow && d == 0 && k > from + 1 && t[k - 2].kind != Tok::Ident) end = k - 1;
+    }
+    for (usize e = end; e > from;) {
+        Tok x = t[e - 1].kind;
+        if (x == Tok::KwConst || x == Tok::KwVolatile || x == Tok::KwNoexcept || x == Tok::Amp || x == Tok::AmpAmp) {
+            --e;
+            continue;
+        }
+        if (x != Tok::RParen) break;
+        usize o = e - 1;
+        for (d = 0; o > from; --o) {
+            if (t[o].kind == Tok::RParen) ++d;
+            if (t[o].kind == Tok::LParen && --d == 0) break;
+        }
+        if (o == from || t[o - 1].kind != Tok::KwNoexcept) return e;
+        e = o - 1;
+    }
+    return w;
+}
+
+// The word `operator` of the function whose parameters start at `open`, and the function's name.
+template <class Tokens>
+static const Token* operator_token(const Tokens& t, usize from, usize open, u32& name) {
+    static const u32 sym_operator = interner().intern("operator");
+    String text = "operator";
+    for (usize k = open; k > from;) {
+        const Token& x = t[--k];
+        if (x.kind == Tok::Ident && x.sym == sym_operator) {
+            bool sign = true;
+            for (usize i = k + 1; i < open; ++i)
+                if (sign &= t[i].kind >= Tok::LParen && t[i].kind <= Tok::Ellipsis; sign) text += token_name(t[i].kind);
+            if (sign && open > k + 1) name = interner().intern(text);
+            else if (t[k + 1].kind != Tok::StrLit) name = sym_operator;
+            return &x;
+        }
+        if (x.kind == Tok::Semi || x.kind == Tok::LBrace || x.kind == Tok::RBrace
+            || ((x.kind == Tok::LParen || x.kind == Tok::RParen) && k + 2 < open))
+            break;
+    }
+    return nullptr;
 }
 
 static void strip_attributes(LexResult& lx, usize from, bool cxx) {
@@ -1220,10 +1272,11 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             String label;
             while (j < t.size() && t[j].kind == Tok::StrLit) label += lx.strings[t[j++].str];
             bool is_label = j < t.size() && t[j].kind == Tok::RParen;
-            const Token& prev = t[w - 1];
+            usize end = is_label && cxx ? params_end(t, from, w) : w;
+            const Token& prev = t[end - 1];
             usize open = from;
             if (is_label && prev.kind == Tok::RParen) {
-                open = w - 1;
+                open = end - 1;
                 for (int d = 0; open > from; --open) {
                     if (t[open].kind == Tok::RParen) ++d;
                     if (t[open].kind == Tok::LParen && --d == 0) break;
@@ -1247,19 +1300,22 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                         else if (t[k - 1].kind == Tok::LBrack && --d == 0) break;
                     if (--k > from && t[k - 1].kind == Tok::Ident) decl = &t[k - 1];
                 }
+                u32 name = decl ? decl->sym : 0;
+                if (cxx && prev.kind == Tok::RParen)
+                    if (const Token* op = operator_token(t, from, open, name)) decl = op;
                 StringView symbol = label;
                 if (target_os_macos && symbol.starts_with('_')) symbol.remove_prefix(1); // C's `f` is `_f` there
-                if (decl && interner().name(decl->sym) != symbol) {
+                if (decl && interner().name(name) != symbol) {
                     const Token* first = decl;
                     while (first > &t[from] && first[-1].line == decl->line && first[-1].kind != Tok::Semi
                            && first[-1].kind != Tok::LBrace && first[-1].kind != Tok::RBrace)
                         --first;
                     LexResult::AsmLabel l{min(first->col, decl->col), decl->col, interner().intern(symbol)};
-                    auto& labels = lx.asm_labels[u64{decl->sym} << 32 | decl->line];
+                    auto& labels = lx.asm_labels[u64{name} << 32 | decl->line];
                     for (const auto& o : labels)
                         if (o.to == l.to && o.label != l.label)
                             fatal(decl->loc(), "one macro declares '%s' twice with different __asm__ names: not supported",
-                                  String(interner().name(decl->sym)).c_str());
+                                  String(interner().name(name)).c_str());
                     labels.push_back(l);
                 }
                 if (prev.kind == Tok::Ident) {
