@@ -571,9 +571,8 @@ const Entry* Parser::lookup_q(int q, u32 sym) const {
     need_decl(sym);
     if (q == -2) {
         // The global float32_t and float64_t can be those of <arm_neon.h>, so std:: has names of its own for them.
-        static const u32 f32 = interner().intern("float32_t"), f64 = interner().intern("float64_t"),
-            std_f32 = interner().intern("__ftl_std_float32_t"), std_f64 = interner().intern("__ftl_std_float64_t");
-        if (sym == f32 || sym == f64) return lookup_q(q, sym == f32 ? std_f32 : std_f64);
+        static const u32 own[] = {interner().intern("__ftl_std_float32_t"), interner().intern("__ftl_std_float64_t")};
+        if (sym - S_float32_t < 2u) return lookup_q(q, own[sym - S_float32_t]);
         if (sym < table_.size())
             for (usize i = table_[sym].size(); i-- > 0;) {
                 const Entry& u = table_[sym][i];
@@ -601,7 +600,33 @@ const Entry* Parser::lookup_q(int q, u32 sym) const {
         }
         return e;
     }
+    if (q == 0 && sym - S_float32_t < 2u && cxx()) {
+        const Entry* e = lookup_in(0, sym);
+        const Entry* own = std_float_name(sym, e);
+        return own ? own : e;
+    }
     return q >= 0 ? lookup_in(u32(q), sym) : lookup(sym);
+}
+
+// Whether the file or the shared header here includes <arm_neon.h>, or another file that reads the same header does.
+bool Parser::neon_names_here() const {
+    const Vec<u8>& neon = lx_.neon_units;
+    if (none_of(neon, [](u8 n) { return n != 0; })) return false;
+    if (parse_setup.line_reads && parse_setup.exact_reads)
+        if (u32 r = read_of_line(toks_[pos_].line)) {
+            for (usize k = 0; k < neon.size() && k < parse_setup.exact_reads->size(); ++k)
+                if (neon[k] && reads_have((*parse_setup.exact_reads)[k], r)) return true;
+            return false;
+        }
+    usize unit = usize(std::ranges::upper_bound(tu_starts_, copied_from(pos_)) - tu_starts_.begin());
+    return unit < neon.size() && neon[unit];
+}
+
+// Without <arm_neon.h>, a plain float32_t or float64_t is the type of <stdfloat>, whatever other files include.
+const Entry* Parser::std_float_name(u32 sym, const Entry* e) const {
+    if (e && (!e->rt || e->depth || e->member || in_runtime() || neon_names_here())) return nullptr;
+    if (!e && base_class_name(sym)) return nullptr;
+    return lookup_q(-2, sym);
 }
 
 u32 Parser::ns_effective(u32 n) const {
@@ -1130,6 +1155,8 @@ const Entry* Parser::class_before_colons_slow(u32 sym, const Entry* e) const {
 }
 
 const Entry* Parser::lookup(u32 sym) const {
+    if (sym - S_float32_t < 2u && cxx()) [[unlikely]]
+        if (const Entry* e = std_float_name(sym, lookup_scopes(sym))) return e;
     if (const Entry* e = lookup_scopes(sym)) {
         if (e->rt || e->member || !cxx() || (e->depth && toks_[pos_ + 1].kind != Tok::ColonColon)) [[likely]]
             return e;
