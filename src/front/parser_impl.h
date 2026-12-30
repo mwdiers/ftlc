@@ -3527,6 +3527,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     void name_member(Func* f, u32 sym, SrcLoc loc);
     Var* asm_named_var(u32 sym, Type* ty, bool tls, bool is_const, SrcLoc loc);
     void link_asm_names();
+    Func* library_function(u32 name, Type* ty);
     Vec<Pair<Func*, Func*>> asm_same_func_;
     bool cand_filters_ = false, fn_views_ = false;
     void note_fn_view(Func* f, u32 sym, SrcLoc loc, bool first = false);
