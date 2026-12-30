@@ -3975,6 +3975,28 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
     }
     if (nullary("__builtin_ftl_optimizing")) return int_lit(lex_options.optimize ? 1 : 0, bool_type, loc);
     if (nullary("__builtin_ftl_cxx26")) return int_lit(lex_options.cxx26 ? 1 : 0, bool_type, loc);
+    if (name == "__builtin_ftl_callback" && peek(1).kind == Tok::LParen) {
+        auto a = call_args();
+        Expr* f = a.size() == 1 ? decay(rvalue(a[0])) : nullptr;
+        if (f && f->kind == ExprKind::FuncRef) f = func_address(f->fn, loc);
+        if (!f || f->ty->kind != TypeKind::Ptr || f->ty->mem_of || !f->ty->base || f->ty->base->kind != TypeKind::Func)
+            fatal(loc, "'__builtin_ftl_callback' takes one pointer to a function");
+        fp_raw_.insert(sig_key(f->ty->base));
+        return callback_address(f, loc);
+    }
+    if (nullary("__builtin_ftl_glibc_bridge")) {
+        hard_off_seen_ = !glibc_bridge;
+        return int_lit(glibc_bridge, int_type, loc);
+    }
+    if (name.starts_with("__builtin_ftl_glibc_bridge_") && peek(1).kind == Tok::LParen && in_runtime()) {
+        auto a = call_args();
+        if (!glibc_bridge) return int_lit(0, int_type, loc);
+        for (StringView f : {"__ftl_glibc_bridge_exit", "__ftl_glibc_bridge_self", "__ftl_glibc_bridge_create",
+                             "__ftl_glibc_bridge_leave", "__ftl_glibc_bridge_release", "__ftl_glibc_bridge_stack",
+                             "__ftl_glibc_bridge_tid", "__ftl_glibc_bridge_fork"})
+            if (f.substr(2) == name.substr(10)) return call_func(runtime_func(f), std::move(a), loc);
+        fatal(loc, "internal: no runtime function for '{}'", String(name));
+    }
     if (nullary("__builtin_ftl_stack_protector")) return int_lit(stack_protector, int_type, loc);
     if (nullary("__builtin_ftl_hardened")) {
         hard_off_seen_ = !lex_options.hardened;
