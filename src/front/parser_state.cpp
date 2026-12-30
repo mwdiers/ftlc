@@ -561,14 +561,19 @@ int Parser::skip_qualifiers(int start) {
     return ns;
 }
 
+// A name of the library is also hidden by another one that it has outside std, as by the float32_t of <arm_neon.h>.
 bool Parser::std_name_hidden(const Entry* e) const {
     const Entry* u = peek().kind == Tok::Ident ? lookup(peek().sym) : nullptr;
-    return u && u != e && !u->rt;
+    return u && (u->rt ? u->kind == EntryKind::Type && u->p != e->p : u != e);
 }
 
 const Entry* Parser::lookup_q(int q, u32 sym) const {
     need_decl(sym);
     if (q == -2) {
+        // The global float32_t and float64_t can be those of <arm_neon.h>, so std:: has names of its own for them.
+        static const u32 f32 = interner().intern("float32_t"), f64 = interner().intern("float64_t"),
+            std_f32 = interner().intern("__ftl_std_float32_t"), std_f64 = interner().intern("__ftl_std_float64_t");
+        if (sym == f32 || sym == f64) return lookup_q(q, sym == f32 ? std_f32 : std_f64);
         if (sym < table_.size())
             for (usize i = table_[sym].size(); i-- > 0;) {
                 const Entry& u = table_[sym][i];

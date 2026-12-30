@@ -75,6 +75,10 @@ struct PluginSupportText {
 };
 bool image_plugin_support(StringView name, StringView text, Vec<Token>& toks, Vec<String>& strs);
 Vec<Pair<StringView, StringView>> prelude_sections();
+// The names after //@section are headers, and the section is read when one of them is included (`*`: always, `all`: as
+// if every one were). `&x` asks for the header or the mark x as well, `!x` keeps the section out when x is included,
+// and `?x` is a gate word of its records. A section with only `&x` and `!x` is read when they allow it. The `-c` of
+// //@section-c marks a section that C reads too. The order does not matter.
 bool prelude_section_wanted(StringView names, const Vec<StringView>& headers, bool all);
 
 }

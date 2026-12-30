@@ -1479,25 +1479,18 @@ Vec<Pair<StringView, StringView>> prelude_sections() {
 }
 
 bool prelude_section_wanted(StringView names, const Vec<StringView>& headers, bool all) {
-    if (all && names.find('&') == StringView::npos) return true;
-    usize k = 0;
-    while (k < names.size()) {
-        while (k < names.size() && names[k] == ' ') ++k;
-        usize e = names.find(' ', k);
-        if (e == StringView::npos) e = names.size();
+    bool plain = false, wanted = all;
+    for (usize k = 0, e; k < names.size(); k = e + 1) {
+        e = std::min(names.find(' ', k), names.size());
         StringView n = names.substr(k, e - k);
-        k = e;
-        if (n.starts_with("?")) continue;
-        if (n.starts_with("&")) {
-            if (!contains(headers, n)) return false;
-            if (all) return true;
-            continue;
-        }
-        if (n == "*") return true;
-        for (StringView h : headers)
-            if (h == n) return true;
+        if (n.empty() || n[0] == '?' || n[0] == '-') continue;
+        if (n[0] == '!' && contains(headers, n.substr(1))) return false;
+        if (n[0] == '&' && !contains(headers, n) && !contains(headers, n.substr(1))) return false;
+        if (n[0] == '!' || n[0] == '&') continue;
+        plain = true;
+        wanted |= n == "*" || contains(headers, n);
     }
-    return false;
+    return wanted || !plain;
 }
 
 namespace {
