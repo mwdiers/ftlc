@@ -725,6 +725,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             compute_block_freq(f_);
             sink_to_exits();
             walk_pointers();
+            find_forwarded();
             gather_pairs();
             simplify_steps();
             sink_compared_extensions();
@@ -751,12 +752,55 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void refresh_uses() {
         if (!uses_fresh_) uses_.build(f_), uses_fresh_ = true;
     }
+    // Loads and stores of a place that the function both reads and writes again and again, like the state of a decoder.
+    // The CPU hands a stored value to the next load of it quickly, but not from or to ldp and stp: those cost a cycle or more
+    // on every such trip, so these accesses stay single. A pointer that moves on in the loop reaches new places each time.
+    Vec<u8> forwarded_;
+    void find_forwarded() {
+        forwarded_.assign(usize(f_.next_id), 0);
+        if (mod_.optimize_size || (f_.attrs & FnAttr::Cold)) return;
+        auto repeated = [](const Inst* i, const Inst* base) {
+            if (i->block->loop_depth == 0) return base->op != Op::Alloca; // the loop may be in a caller
+            return !base->block || base->block->loop_depth < i->block->loop_depth;
+        };
+        UnorderedMap<const Inst*, Vec<Inst*>> by_base;
+        for (Inst* i : insts_of(f_)) {
+            if (i->dead || (i->op != Op::Load && i->op != Op::Store) || access_bytes(i) < 4) continue;
+            const Inst* base = split_address(i->ops[0]).first;
+            if (repeated(i, base)) by_base[base].push_back(i);
+        }
+        for (auto& [base, v] : by_base) {
+            auto offset = [](const Inst* i) { return split_address(i->ops[0]).second; };
+            stable_sort(v, [&](const Inst* a, const Inst* b) { return offset(a) < offset(b); });
+            // Eight or more neighbors are an array: by the time its values are read again, they are no longer handed over.
+            constexpr usize array = 8;
+            usize run = 0, places = 0;
+            i64 last = 0;
+            auto end_run = [&](usize z) {
+                for (; run < z; ++run)
+                    if (places >= array) forwarded_[v[run]->id] = 0;
+                places = 0;
+            };
+            for (usize a = 0, z; a < v.size(); a = z) {
+                i64 off = offset(v[a]);
+                bool loads = false, stores = false;
+                for (z = a; z < v.size() && offset(v[z]) == off; ++z) (v[z]->op == Op::Load ? loads : stores) = true;
+                if (!loads || !stores || off - last != access_bytes(v[a])) end_run(a);
+                if (!loads || !stores) continue;
+                for (usize k = a; k < z; ++k) forwarded_[v[k]->id] = 1;
+                ++places, last = off;
+            }
+            end_run(v.size());
+        }
+    }
+    bool forwarded(const Inst* i) const { return usize(i->id) < forwarded_.size() && forwarded_[i->id]; }
     void gather_pairs() {
         constexpr usize reach = 12;
         auto pairs = [&](const Inst* i, const Inst* j) {
             const Inst* x = i->op == Op::Load ? i : i->ops[1];
             const Inst* y = j->op == Op::Load ? j : j->ops[1];
             i64 w = access_bytes(i);
+            if (forwarded(i) || forwarded(j)) return false;
             if (w < 4 || access_bytes(j) != w || in_v(x->ty) != in_v(y->ty) || (is_fp(x->ty) && (i->mem != Ty::None && i->mem != x->ty))) return false;
             if (i->op == Op::Load && w == 4 && !in_v(x->ty) && (i->mem_signed && x->ty == Ty::I64) != (j->mem_signed && y->ty == Ty::I64)) return false;
             auto [bi, oi] = split_address(i->ops[0]);
@@ -2161,12 +2205,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
         i32 step = 0;
         bool fp = false;
         i64 off = 0;
+        bool single = false;
     } last_;
+    bool single_ = false; // the access being emitted must not become half of a pair
     static bool pair_reach(i64 off, i64 bytes) { return off % bytes == 0 && off >= -64 * bytes && off < 64 * bytes; }
     bool joins_last(const Access& m) {
         const Access& p = last_;
         i64 bytes = i64{1} << m.size, lo = min(p.off, m.off);
-        if (p.at + 4 != a_.pos() || p.size != m.size || p.opc != m.opc || p.fp != m.fp || p.base != m.base || m.size < 2
+        if (p.single || m.single || p.at + 4 != a_.pos() || p.size != m.size || p.opc != m.opc || p.fp != m.fp || p.base != m.base || m.size < 2
             || max(p.off, m.off) != lo + bytes || !pair_reach(lo, bytes) || (m.opc && (p.rt == m.rt || (!m.fp && p.rt == m.base))))
             return false;
         if (p.step && (lo != p.off || !pair_reach(p.step, bytes) || (m.rt == m.base && !m.fp))) return false;
@@ -2194,7 +2240,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void mem_access(u32 size, u32 opc, bool fp, u32 rt, u32 base, i64 off) {
         if (steps_base(size, opc, fp, rt, base, off)) return;
         u64 bytes = u64{1} << size;
-        Access m{a_.pos(), size, opc, rt, base, 0, fp, off};
+        Access m{a_.pos(), size, opc, rt, base, 0, fp, off, single_};
         if (joins_last(m)) return;
         if (off >= 0 && off % i64(bytes) == 0 && off / i64(bytes) < 4096) {
             last_ = m;
@@ -3273,7 +3319,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     Inst* paired_ = nullptr;
     bool pair(Inst* i) {
         Inst* j = next_emitted(i);
-        if (!j || j->op != i->op) return false;
+        if (!j || j->op != i->op || forwarded(i) || forwarded(j)) return false;
         bool load = i->op == Op::Load;
         Inst* vi = load ? i : i->ops[1];
         Inst* vj = load ? j : j->ops[1];
@@ -3812,10 +3858,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (i->op == Op::Sub) last_sub_ = i;
                 return;
             case Op::Load:
+                single_ = forwarded(i);
                 if (live(i) && !pair(i)) load(i);
+                single_ = false;
                 return;
             case Op::Store:
+                single_ = forwarded(i);
                 if (!pair(i)) store(i);
+                single_ = false;
                 return;
             case Op::Call: call(i); return;
             case Op::Syscall:
