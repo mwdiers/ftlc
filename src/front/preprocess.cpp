@@ -507,6 +507,7 @@ static bool provided_linux_header(StringView n) {
 #if defined(FTL_OS_LINUX)
     static constexpr StringView names = " linux/input.h linux/input-event-codes.h linux/hidraw.h linux/capability.h"
         " linux/fiemap.h linux/aio_abi.h linux/mempolicy.h linux/taskstats.h linux/magic.h linux/netlink.h"
+        // spelling-exempt: linux/neighbour.h is the name of a Linux kernel header.
         " linux/rtnetlink.h linux/if_link.h linux/if_addr.h linux/neighbour.h linux/if.h linux/openat2.h"
         " linux/xattr.h linux/ioctl.h linux/types.h linux/version.h linux/landlock.h sys/xattr.h net/if.h ";
     return listed_word(names, n);
@@ -921,6 +922,7 @@ static const char* header_int_gate(const HeaderInt* c) {
         const char* headers;
     };
     static constexpr const char* netlink
+        // spelling-exempt: linux/neighbour.h is the name of a Linux kernel header.
         = " linux/netlink.h linux/rtnetlink.h linux/genetlink.h linux/if_link.h linux/if_addr.h linux/neighbour.h ";
     static constexpr const char* input = " linux/input.h linux/uinput.h linux/joystick.h ";
     static constexpr Gate gates[] = {{"HID", " linux/hidraw.h "}, {"CAP_", " linux/capability.h sys/capability.h "},
@@ -928,7 +930,9 @@ static const char* header_int_gate(const HeaderInt* c) {
         {"IOCB_", " linux/aio_abi.h "}, {"MPOL_", " linux/mempolicy.h numaif.h "},
         {"ALG_", " linux/if_alg.h "}, {"NT_", " elf.h link.h "}, {"TASKSTATS_", " linux/taskstats.h "}, {"TS_COMM", " linux/taskstats.h "},
         {"XATTR_", " sys/xattr.h linux/xattr.h "}, {"IFLA_", " linux/if_link.h linux/rtnetlink.h "},
+        // spelling-exempt: linux/neighbour.h is the name of a Linux kernel header.
         {"IFA_", " linux/if_addr.h linux/rtnetlink.h "}, {"NDA_", " linux/neighbour.h linux/rtnetlink.h "},
+        // spelling-exempt: linux/neighbour.h is the name of a Linux kernel header.
         {"NTF_", " linux/neighbour.h linux/rtnetlink.h "}, {"NUD_", " linux/neighbour.h linux/rtnetlink.h "},
         {"IFF_LOWER_UP", " linux/if.h "}, {"IFF_DORMANT", " linux/if.h "}, {"IFF_ECHO", " linux/if.h "},
         {"IFF_", " net/if.h linux/if.h "}, {"IFHWADDRLEN", " net/if.h linux/if.h "},
@@ -1609,6 +1613,7 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
            "HIDIOCGOUTPUT(len) _IOC(_IOC_WRITE | _IOC_READ, 'H', 0x0C, len)\n");
     bool rtnetlink = uapi && included("linux/rtnetlink.h"), if_link = uapi && included("linux/if_link.h"),
          if_addr = uapi && included("linux/if_addr.h");
+    // spelling-exempt: linux/neighbour.h is the name of a Linux kernel header.
     if (rtnetlink || if_link || if_addr || (uapi && (included("linux/netlink.h") || included("linux/neighbour.h")
         || included("linux/genetlink.h"))))
         fn("NLMSG_ALIGN(len) (((len) + NLMSG_ALIGNTO - 1) & ~(NLMSG_ALIGNTO - 1))\n"
