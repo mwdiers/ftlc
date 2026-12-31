@@ -5581,6 +5581,10 @@ void Executable::take(IR::Function& f) {
     f.code = code;
     generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer);
     code->clobbers = bottom_up ? clobbers(f, *code) : all_clobbers;
+    // Where a loop lies within 32 bytes can change its time by 5%. The code before the function should not decide that.
+    if (opts_.optimize && !m_->optimize_size && !(f.attrs & FnAttr::Cold)
+        && any_of(f.blocks, [](const IR::Block* b) { return b->loop_depth > 0; }))
+        f.align = max<u32>(f.align, 32);
 }
 
 Executable::CodeFacts Executable::code_facts(const IR::Function& f) {
