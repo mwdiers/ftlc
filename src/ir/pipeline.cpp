@@ -1261,7 +1261,10 @@ void optimize(Module& m, int level, FunctionSink* sink) {
         mark_allocators();
         fold_unwritten_globals(m);
     }
-    if (level >= 2) propagate_constant_arguments(m);
+    if (level >= 2) {
+        propagate_constant_arguments(m);
+        copy_for_constant_arguments(m);
+    }
     pass_in_registers(m);
     if constexpr (target_has_two_word_return) return_in_registers(m);
     else
