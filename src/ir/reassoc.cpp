@@ -73,6 +73,15 @@ static void place_made(Block* b, Vec<Item>& made, Vec<Inst*>& seq) {
     b->edit_insts([&](Vec<Inst*>& v) { v.assign(seq.begin(), seq.end()); });
 }
 
+// `(x & y) | (~x & z)`: no bit is set on both sides, so the `|` may be a `+`.
+bool adds_apart(const Inst* i) {
+    if (i->op != Op::Or || i->ops[0]->op != Op::And || i->ops[1]->op != Op::And) return false;
+    for (const Inst* p : i->ops[0]->ops)
+        for (const Inst* q : i->ops[1]->ops)
+            if ((p->op == Op::Not && p->ops[0] == q) || (q->op == Op::Not && q->ops[0] == p)) return true;
+    return false;
+}
+
 struct Tree {
     const Inst* root;
     const Vec<u32>& uses;
@@ -82,10 +91,15 @@ struct Tree {
     int phi_depth = 0;
     int phis = 0;
     bool too_big = false;
+    bool ors = false;
 
+    bool same(const Inst* n) const {
+        if (same_op(root, n)) return true;
+        return ors && root->op == Op::Add && n->ty == root->ty && n->block == root->block && !n->dead && adds_apart(n);
+    }
     void walk(Inst* n, int depth) {
         if (too_big) return;
-        if (depth > 0 && !(same_op(root, n) && uses[n->id] == 1)) {
+        if (depth > 0 && !(same(n) && uses[n->id] == 1)) {
             if (n == phi) ++phis, phi_depth = depth;
             leaves.push_back(n);
             if (leaves.size() > max_leaves) too_big = true;
@@ -312,6 +326,7 @@ bool reassociate_by_height(Function& f) {
             leaves.clear();
             inner.clear();
             Tree t{v, uses, nullptr, leaves, inner};
+            t.ors = true;
             t.walk(v, 0);
             if (t.too_big || inner.empty()) continue;
             bool add = v->op == Op::Add, skip = false;
@@ -341,10 +356,16 @@ bool reassociate_by_height(Function& f) {
                 items.push_back(l);
             }
             i32 lat = latency(v);
+            // The constant is added last, where it may become part of an address, unless the last value waits for it.
+            bool early = false;
             {
-                i32 nh = items[0].height;
-                for (usize k = 1; k < items.size(); ++k) nh = max(nh, items[k].height) + lat;
-                if (add && konst) nh += lat;
+                i32 nh = items[0].height, last = items.back().height;
+                for (usize k = 1; k + 1 < items.size(); ++k) nh = max(nh, items[k].height) + lat;
+                const Inst* u = user[v->id];
+                early = add && konst && last > nh && v->ty == Ty::I32 && !(u && (u->op == Op::SExt || u->op == Op::ZExt));
+                if (early) nh += lat;
+                nh = max(nh, last) + lat;
+                if (add && konst && !early) nh += lat;
                 if (nh >= height[v->id]) continue;
                 height[v->id] = nh;
             }
@@ -363,9 +384,10 @@ bool reassociate_by_height(Function& f) {
             seq.clear();
             Item x = items[0];
             for (usize k = 1; k + 1 < items.size(); ++k) x = make(x, items[k]);
+            if (early) x = make(x, {konst, x.key, 0});
             Item y = items.back();
             for (Inst* n : inner) truncate_operands(n, 0), kill(n);
-            if (add && konst) {
+            if (add && konst && !early) {
                 Item r = make(x, y);
                 set_operands(v, {r.v, konst});
                 user[r.v->id] = v;
