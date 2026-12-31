@@ -111,6 +111,9 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false,
 bool vectorize_permutations(Function& f);
 bool vectorize_byte_row(Function& f, Block* b);
 bool vectorize_records(Function& f);
+bool vectorize_loops_neon(Function& f);
+bool unswitch_vector_loops(Function& f);
+bool vectorize_rows_neon(const Module& m, Function& f);
 int lane_candidates(const Function& f);
 bool vectorize_lanes(Function& f, const Module* m, bool narrow);
 bool vectorize_lanes(Function& f, const Module* m, Block* b);

@@ -7107,7 +7107,8 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size, cons
         };
         if (none_of(f.blocks, [&](const Block* b) {
                 return any_of(b->succs, [&](const Block* s) {
-                    return s->rpo <= b->rpo && (s == b || (s->preds.size() == 2 && near(s, b)));
+                    return s->rpo <= b->rpo
+                        && (s == b || (s->preds.size() == 2 && (arch_info.arch == Arch::A64 || near(s, b))));
                 });
             }))
             return false;
@@ -7115,6 +7116,8 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size, cons
     if constexpr (!target_has_vec128_int) return FloatVectorizer(f, false, false, false).run();
     if (target_has_neon && f.c_runtime) return FloatVectorizer(f, false, false, false).run();
     i32 id0 = f.next_id;
+    bool graphs = false;
+    if (target_has_neon && !size) graphs = vectorize_loops_neon(f);
     Vec<Narrowed> narrowed;
     narrow_truncated_arith(f, narrowed);
     if (avx2 && !zmm) {
@@ -7272,7 +7275,7 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size, cons
         undo_narrowing(narrowed);
         eliminate_dead_code(f);
     }
-    bool changed = float_changed || int_changed || pattern_changed || merged || retyped || !narrowed.empty();
+    bool changed = graphs || float_changed || int_changed || pattern_changed || merged || retyped || !narrowed.empty();
     for (Block* e = f.blocks[0]; !changed && !e->insts.empty() && e->insts[0]->op == Op::Const && e->insts[0]->id >= id0;)
         e->erase_at(0);
     return changed;

@@ -87,6 +87,7 @@
 #include "ir/vectorize_lanes.cpp"
 #include "ir/vectorize.cpp"
 #include "ir/vectorize_permute.cpp"
+#include "ir/vectorize_neon.cpp"
 #include "ir/promote.cpp"
 #include "ir/loadpromote.cpp"
 #include "ir/vector_buffers.cpp"

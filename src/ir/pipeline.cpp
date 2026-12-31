@@ -492,6 +492,13 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             fold_constant_branches(f);
             eliminate_dead_code(f);
             if (align_fill_loops(f)) simplify(f);
+            if (target_has_neon && unswitch_vector_loops(f)) {
+                simplify(f);
+                local_value_numbering(m, f);
+                fold_dominated_branches(f, !m.null_checks);
+                simplify_cfg(f);
+                eliminate_dead_code(f);
+            }
             checked_dominance(f, "vectorize");
         }
         if (GATED(loops, promote_loop_loads(f, true))) eliminate_dead_code(f);
@@ -552,6 +559,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         }
         GATED(loops, reassociate_loop_chains(f));
         reassociate_by_height(f);
+        if constexpr (target_has_neon)
+            if (vectorize_rows_neon(m, f)) checked_dominance(f, "neon rows");
         if (target_has_vec128_int && slp_vectorize(m, f)) {
             local_value_numbering(m, f);
             eliminate_dead_code(f), checked_dominance(f, "slp");

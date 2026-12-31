@@ -49,6 +49,9 @@ struct Unswitcher {
     Vec<Pair<i32, i32>> loops;
     Vec<i32> cands;
     usize growth = 0;
+    bool vectors = false;  // for the checks before the vector loops inside
+    Vec<Block*> short_;    // copies of loops, for counts that are too small for the vector loop
+    bool short_too = false; // these come last
 
     explicit Unswitcher(Function& fn) : f(fn) {}
 
@@ -168,7 +171,7 @@ struct Unswitcher {
             in[b->id] = 1;
             body.push_back(b);
             size += b->insts.size();
-            if (size > max_loop_insts) return false;
+            if (size > (vectors ? 2 * max_loop_insts : max_loop_insts)) return false;
             for (const Inst* i : b->insts)
                 if (i->op == Op::Alloca || i->op == Op::Syscall
                     || (i->op == Op::Call && !(i->callee->attrs & FnAttr::Cold)))
@@ -185,6 +188,27 @@ struct Unswitcher {
             for (Block* p : x->preds) work.push_back(p);
         }
         return ok;
+    }
+
+    // A check that vector code makes in each iteration of the loop h around it, though it always turns out the same: whether
+    // there is enough for the vector loop, then whether that leaves anything, and in the copy of h for less, what else to do.
+    Inst* vector_check(Block* h, usize size, usize& g) {
+        const bool is_short = contains(short_, h);
+        bool has_vectors = false, rest = false;
+        for (const Block* b : body) has_vectors |= b->vector_loop, rest |= b->few_left;
+        if (h->vector_loop || h->few_left || (is_short && !short_too) || (!is_short && (!has_vectors || !rest))) return nullptr;
+        compute_loop_depth(f);
+        for (Block* b : order) {
+            Inst* t = b->terminator();
+            if (t->op != Op::CondBr || t->ops[0]->is_const() || b->succs[0] == b->succs[1] || b->loop_depth != h->loop_depth
+                || !inside(b->succs[0]) || !inside(b->succs[1]) || !invariant(t->ops[0], max_cond_depth)
+                || (!is_short && !b->succs[0]->vector_loop && !(b->preds.size() == 1 && b->preds[0]->vector_loop)))
+                continue;
+            usize copies = copy_size(h, t, 0) + copy_size(h, t, 1);
+            g = copies > size ? copies - size : 0;
+            if (g <= max_growth && growth + g <= max_function_growth) return t;
+        }
+        return nullptr;
     }
 
     bool once() {
@@ -207,7 +231,9 @@ struct Unswitcher {
                 order.assign(body.begin(), body.end());
                 sort(order, [](const Block* x, const Block* y) { return x->id < y->id; });
                 i32 deepest = -1;
+                if (vectors && (term = vector_check(h, size, g))) cond = term->ops[0];
                 for (Block* b : order) {
+                    if (vectors) break;
                     Inst* t = b->terminator();
                     bool sw = t->op == Op::Switch;
                     if ((t->op != Op::CondBr && !sw) || t->ops[0]->is_const() || b->succs[0] == b->succs[1]
@@ -256,6 +282,7 @@ struct Unswitcher {
                 Block* c = bmaps[j][b->id];
                 copy_of[c] = j;
                 c->cold = b->cold, c->hint_cold = b->hint_cold, c->in_handler = b->in_handler;
+                c->vector_loop = b->vector_loop, c->few_left = b->few_left, c->short_tail = b->short_tail;
                 if (b->count) c->count = max<u64>(to_count(f64(b->count) * part[j]), 1);
                 for (Block* s : b->succs) {
                     if (inside(s)) continue;
@@ -267,6 +294,9 @@ struct Unswitcher {
         }
         for (Block* b : body)
             if (b->count) b->count = max<u64>(to_count(f64(b->count) * part[0]), 1);
+        if (vectors) {
+            if (contains(short_, h) || term->block->succs[0]->vector_loop) short_.push_back(bmaps[1][h->id]);
+        }
         Vec<Pair<Pair<Inst*, Block*>, Inst*>> phis;
         for (const LiveOut& u : uses) {
             Inst* v = u.user->ops[u.slot];
@@ -311,11 +341,12 @@ bool defined_before(const Inst* v, int d, i32 at) {
 
 }
 
-bool unswitch_loops(Function& f) {
+static bool unswitch(Function& f, bool vectors) {
     Unswitcher u(f);
+    u.vectors = vectors;
     find_candidates(f, u.loops, u.cands);
     bool changed = false;
-    for (int n = 0; n < max_unswitches && u.once(); ++n) {
+    for (int n = 0; n < max_unswitches && (u.once() || (vectors && !std::exchange(u.short_too, true) && u.once())); ++n) {
         changed = true;
         fold_constant_branches(f);
         if (n + 1 < max_unswitches) find_candidates(f, u.loops, u.cands);
@@ -326,6 +357,11 @@ bool unswitch_loops(Function& f) {
         compute_rpo(f);
     }
     return changed;
+}
+
+bool unswitch_loops(Function& f) { return unswitch(f, false); }
+bool unswitch_vector_loops(Function& f) {
+    return any_of(f.blocks, [](const Block* b) { return b->few_left; }) && unswitch(f, true);
 }
 
 }
