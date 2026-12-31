@@ -2655,9 +2655,55 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
     bool forwards(const Block* b) const { return fwd_[b->id] != b; }
+    // The order in which the blocks are written. The end of a loop that several branches jump to goes right before the loop's
+    // start: a jump there then runs on into the next round, instead of jumping a second time.
+    Vec<Block*> emit_order_;
+    Vec<u32> emit_at_;
+    void order_blocks() {
+        usize nb = f_.blocks.size();
+        emit_order_.clear();
+        emit_order_.reserve(nb);
+        struct Tail {
+            Block* latch = nullptr;
+            Block* edge = nullptr;
+        };
+        Vec<Tail> tails;
+        Vec<u8> moved;
+        for (Block* h : f_.blocks) {
+            if (!optimized_ || h->loop_depth == 0 || h->id == 0) continue;
+            Tail t;
+            usize backs = 0;
+            for (Block* p : h->preds)
+                if (dominates(h, p)) ++backs, t.latch = p;
+            if (backs != 1) continue;
+            if (t.latch->insts.size() == 1 && t.latch->insts[0]->op == Op::Br && t.latch->preds.size() == 1)
+                t.edge = t.latch, t.latch = t.latch->preds[0];
+            const Inst* end = t.latch->terminator();
+            if (t.latch == h || t.latch->preds.size() < 2 || t.latch->loop_depth != h->loop_depth || t.latch->id < h->id
+                || !end || (end->op != Op::Br && end->op != Op::CondBr))
+                continue;
+            if (tails.empty()) tails.assign(nb, {}), moved.assign(nb, 0);
+            tails[h->id] = t;
+            moved[t.latch->id] = 1;
+            if (t.edge) moved[t.edge->id] = 1;
+        }
+        for (Block* b : f_.blocks) {
+            if (!tails.empty()) {
+                if (moved[b->id]) continue;
+                if (const Tail& t = tails[b->id]; t.latch) {
+                    emit_order_.push_back(t.latch);
+                    if (t.edge) emit_order_.push_back(t.edge);
+                }
+            }
+            emit_order_.push_back(b);
+        }
+        if (emit_order_.size() != nb) fatal("internal: a64: the block order of {} lost a block", f_.name);
+        emit_at_.assign(nb, 0);
+        for (usize k = 0; k < nb; ++k) emit_at_[emit_order_[k]->id] = u32(k);
+    }
     Block* next_block(const Block* b) const {
-        for (usize k = usize(b->id) + 1; k < f_.blocks.size(); ++k)
-            if (!forwards(f_.blocks[k])) return f_.blocks[k];
+        for (usize k = usize(emit_at_[b->id]) + 1; k < emit_order_.size(); ++k)
+            if (!forwards(emit_order_[k])) return emit_order_[k];
         return nullptr;
     }
     struct BlockCode {
@@ -3021,8 +3067,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     bool test_reaches(const Block* from, const Block* to) const {
         to = fwd_[to->id];
-        if (to->id <= from->id) return a_.pos() + 64 - block_pos_[to->id] < 1u << 15;
-        return tests_ && before_[usize(to->id)] - before_[usize(from->id)] < 3072;
+        u32 at = emit_at_[from->id], goal = emit_at_[to->id];
+        if (goal <= at) return a_.pos() + 64 - block_pos_[to->id] < 1u << 15;
+        return tests_ && before_[goal] - before_[at] < 3072;
     }
     bool latch_edge(const Block* from, const Block* e) const {
         if (!opt_ || e->id <= from->id || e->preds.size() != 1 || e->insts.size() != 1 || e->insts[0]->op != Op::Br || forwards(e)) return false;
@@ -4901,13 +4948,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (!wrap_) prologue();
         entry_moves();
         find_forwarders();
+        order_blocks();
         before_.assign(1, 0);
-        for (const Block* b : f_.blocks) before_.push_back(before_.back() + b->insts.size() + 2);
+        for (const Block* b : emit_order_) before_.push_back(before_.back() + b->insts.size() + 2);
         block_pos_.assign(f_.blocks.size(), 0);
         flags_out_.assign(f_.blocks.size(), {});
         def_at_.assign(usize(f_.next_id), SIZE_MAX);
         code_of_.assign(f_.blocks.size(), {});
-        for (Block* b : f_.blocks) {
+        for (Block* b : emit_order_) {
             if (forwards(b)) continue;
             lse_held_ = false;
             block_pos_[b->id] = block_start_ = a_.pos();
