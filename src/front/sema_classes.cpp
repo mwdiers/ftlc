@@ -2748,7 +2748,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                             && peek(ck + 1).kind != Tok::Amp
                             && peek(ck + 1).kind != Tok::AmpAmp && !is_friend))) {
             if (is_dtor) next();
-            next();
+            SrcLoc name_at = next().loc();
             if (is(Tok::Lt) && sd->tmpl) skip_angles();
             Vec<Var*> params;
             SrcLoc at = peek().loc();
@@ -2766,6 +2766,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             bool ne = last_noexcept_, strict = last_noexcept_strict_;
             if (is_dtor && !last_noexcept_spec_) ne = strict = implicit_nx_dtor = true;
             Func* f = make_method(st, is_dtor ? S_dtor : name, fty, params, false);
+            name_member(f, name, name_at);
             declaration_attrs(f, member_from);
             f->is_noexcept = ne;
             f->strict_noexcept = strict;
@@ -2871,7 +2872,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             }
         }
         if (is_ident(S_operator) && (is_type_start(1) || peek(1).kind == Tok::KwBool || decltype_auto_at(1))) {
-            next();
+            SrcLoc name_at = next().loc();
             DeclSpec cds;
             Type* to = conversion_type_id(&cds);
             u32 n = conversion_name(to, cds);
@@ -2882,6 +2883,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             bool xobj = explicit_this_ && !params.empty() && params[0] == explicit_this_;
             explicit_this_ = nullptr;
             Func* f = make_method(st, n, fty, params, xobj);
+            name_member(f, n, name_at);
             declaration_attrs(f, member_from);
             f->strict_noexcept = last_noexcept_strict_ && !in_runtime();
             if (!in_runtime()) f->constexpr_kind = is_consteval ? 3 : is_constexpr ? 2 : 1;
@@ -3115,6 +3117,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                 bool alloc_op = alloc_ops_ && (interner().name(fname).starts_with("operator new")
                                                || interner().name(fname).starts_with("operator delete"));
                 Func* f = make_method(st, fname, ft, params, is_static || ds.is_static || xobj || alloc_op);
+                name_member(f, fname, dloc);
                 f->strict_noexcept = last_noexcept_strict_ && !in_runtime();
                 if (nx_at) defer_nx(f, st, nx_at, params);
                 declaration_attrs(f, member_from);
@@ -3138,6 +3141,11 @@ Type* Parser::class_body(Type* st, u32 name) {
                 break;
             }
             if (is_static || ds.is_static) {
+                if (!is(Tok::Assign) && !is(Tok::LBrace))
+                    if (Var* v = asm_named_var(fname, ft, ds.is_tls, decl_const(ft, ds), dloc)) {
+                        sd->statics.push_back({fname, v}), mark_member_name(fname);
+                        continue;
+                    }
                 Var* g = arena().make<Var>();
                 String full = String(interner().name(sd->name)) + "::" + String(interner().name(fname));
                 g->name = interner().intern(full);

@@ -1955,7 +1955,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* closure_as_fn_ptr(Expr* e, SrcLoc loc);
     bool alias_retyped(Type* a, Type* t);
     bool scalar_signature(const Type* f);
-    bool alias_thunk(Func* af, Func* tf, bool any_type = false);
+    bool alias_thunk(Func* af, Func* tf, bool any_type = false, bool members = false);
     Expr* abi_value(Expr* e, Type* to);
     Vec<Expr*> abi_args(ListRef<Type*> ps, usize from, const Vec<Expr*>& args, SrcLoc loc);
     Expr* abi_result(Expr* c, Type* want, SrcLoc loc);
@@ -3463,8 +3463,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     }
     void define_asm_functions();
     u32 asm_label(u32 sym, SrcLoc loc) const {
-        auto it = lx_.asm_labels.find(u64{sym} << 32 | loc.line);
-        return it == lx_.asm_labels.end() || depth() != 0 || in_runtime() ? 0 : it->second;
+        return depth() != 0 || in_runtime() ? 0 : lx_.asm_label(sym, loc);
     }
     const Entry* asm_label_target(u32 sym, SrcLoc loc) const {
         u32 label = lx_.asm_labels.empty() ? 0 : asm_label(sym, loc);
@@ -3472,6 +3471,11 @@ class Parser : TokenCursor, ParseState, SoftState {
         return e && e->kind == EntryKind::Var && e->depth == 0 ? e : nullptr;
     }
     UnorderedMap<u32, Func*> asm_symbol_funcs_;
+    Vec<Pair<Func*, u32>> asm_renamed_; // functions with an `__asm__` name, and the name
+    void name_member(Func* f, u32 sym, SrcLoc loc);
+    Var* asm_named_var(u32 sym, Type* ty, bool tls, bool is_const, SrcLoc loc);
+    void link_asm_names();
+    Func* library_function(u32 name, Type* ty);
     Vec<Pair<Func*, Func*>> asm_same_func_;
     bool cand_filters_ = false, fn_views_ = false;
     void note_fn_view(Func* f, u32 sym, SrcLoc loc, bool first = false);

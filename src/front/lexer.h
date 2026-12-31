@@ -207,7 +207,22 @@ struct LexResult {
     Vec<Token> tokens;
     Vec<String> strings;
     UnorderedMap<u64, String> asm_regs;
-    UnorderedMap<u64, u32> asm_labels;
+    struct AsmLabel {
+        u32 from, to, label; // columns of the declaration's start and of the name
+    };
+    UnorderedMap<u64, Vec<AsmLabel>> asm_labels; // by name and line
+    static u32 asm_label_key(u32 sym) { // `operator int` and `operator new` are kept as `operator`
+        StringView n = interner().name(sym);
+        return n.starts_with("operator ") ? interner().intern("operator") : sym;
+    }
+    u32 asm_label(u32 sym, SrcLoc loc) const {
+        sym = asm_label_key(sym);
+        auto it = asm_labels.find(u64{sym} << 32 | loc.line);
+        if (it != asm_labels.end())
+            for (const AsmLabel& l : it->second)
+                if (l.from <= loc.col && loc.col <= l.to) return l.label;
+        return 0;
+    }
     Vec<String> includes;
     using LineMark = Ftl::LineMark;
     Vec<LineMark> line_marks;

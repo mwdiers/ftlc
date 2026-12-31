@@ -1004,11 +1004,80 @@ Stmt* Parser::asm_blob(
     return b;
 }
 
+void Parser::name_member(Func* f, u32 sym, SrcLoc loc) {
+    u32 label = lx_.asm_labels.empty() || in_runtime() ? 0 : lx_.asm_label(sym, loc);
+    if (!label) return;
+    asm_renamed_.push_back({f, label});
+    asm_symbol_funcs_.try_emplace(label, f);
+}
+
+Var* Parser::asm_named_var(u32 sym, Type* ty, bool tls, bool is_const, SrcLoc loc) {
+    u32 label = lx_.asm_labels.empty() || in_runtime() ? 0 : lx_.asm_label(sym, loc);
+    if (!label) return nullptr;
+    const Entry* e = lookup_in(0, label, false);
+    if (e && e->kind == EntryKind::Var && e->depth == 0) return static_cast<Var*>(e->p);
+    return outer_var(label, 0, ty, tls, is_const, loc, true);
+}
+
+// The C library's function of this name, also if no file spells the name.
+Func* Parser::library_function(u32 name, Type* ty) {
+    StringView n = interner().name(name);
+    for (int tries = 0; tries < 2; ++tries) {
+        if (tries && !(lx_.lib_load && demand_records(name))) break;
+        if (Func* r = runtime_func(n); r && r->c_runtime) return r;
+        const Entry* e = lookup_in(0, name, false); // C++ may have overloads of it
+        Func *c = nullptr, *same = nullptr;
+        for (Func* r = e && e->kind == EntryKind::Func ? static_cast<Func*>(e->p) : nullptr; r; r = r->next_overload)
+            if (r->runtime && !r->ns) {
+                if (r->c_runtime && !c) c = r;
+                if (!r->c_runtime && same_type(r->ty, ty)) same = r;
+            }
+        if (c || same) return c ? c : same;
+    }
+    if (!cxx()) return nullptr;
+    // These are no functions in C++, where the compiler knows them.
+    if (n == "printf") return rt(HookId::rt_printf);
+    if (n == "scanf") return rt(HookId::rt_scanf);
+    if (n == "abs") return library_function(interner().intern("labs"), ty);
+    return n.starts_with("__") ? nullptr : library_function(interner().intern("__ftl_fn_" + String(n)), ty);
+}
+
+// Functions declared with an `__asm__` name, and C functions declared under a name that another one has from `__asm__`,
+// are the functions that define the name, or the C library's if no file does.
+void Parser::link_asm_names() {
+    if (asm_renamed_.empty()) return;
+    auto defined = [](const Func* f) { return (f->body || f->lazy) && !f->runtime; };
+    auto c_symbol = [&](Func* f) {
+        return !f->cls && !f->runtime && !c_static_fns_.contains(f)
+            && (f->extern_c || (unit_langs_ ? f->c_linkage == 1 : !cxx()));
+    };
+    UnorderedMap<u32, Func*> defs;
+    for (auto [f, name] : asm_renamed_)
+        if (defined(f)) defs.try_emplace(name, f);
+    bool named = !defs.empty();
+    for (Func* f : prog_.funcs)
+        if (defined(f) && c_symbol(f)) defs.try_emplace(plain_name(f->name), f);
+    auto link = [&](Func* f, u32 name, bool library) {
+        if (defined(f) || f->link || f->runtime || !(f->referenced || f->address_used)) return;
+        auto it = defs.find(name);
+        Func* to = it != defs.end() ? it->second : nullptr;
+        if (!to && library && !asm_funcs_.contains(name)) to = library_function(name, f->ty);
+        if (!to || to == f || alias_thunk(f, to, false, true)) return;
+        if (to->runtime ? same_type(f->ty, to->ty) : f->ty->params.size() == to->ty->params.size()) use(to), f->link = to;
+    };
+    for (usize k = 0; k < asm_renamed_.size(); ++k) link(asm_renamed_[k].first, asm_renamed_[k].second, true);
+    if (named)
+        for (usize k = 0; k < prog_.funcs.size(); ++k)
+            if (Func* f = prog_.funcs[k]; c_symbol(f)) link(f, plain_name(f->name), false);
+}
+
 void Parser::define_asm_functions() {
     for (AsmFile& af : asm_files_) resolve_asm_symbols(af);
     UnorderedMap<const Func*, u32> symbol_of;
     for (const auto& [sym, f] : asm_symbol_funcs_)
         if (sym != f->name && asm_funcs_.contains(sym)) symbol_of.emplace(f, sym);
+    for (auto [f, sym] : asm_renamed_)
+        if (asm_funcs_.contains(sym)) symbol_of.emplace(f, sym);
     for (Func* f : prog_.funcs) {
         auto it = asm_funcs_.find(f->name);
         if (auto s = symbol_of.find(f); it == asm_funcs_.end() && s != symbol_of.end()) it = asm_funcs_.find(s->second);
@@ -1988,8 +2057,7 @@ Stmt* Parser::local_decl() {
             need_decl(name);
             u32 gname = name;
             if (!lx_.asm_labels.empty() && !in_runtime())
-                if (auto it = lx_.asm_labels.find(u64{name} << 32 | dloc.line); it != lx_.asm_labels.end())
-                    gname = it->second;
+                if (u32 label = lx_.asm_label(name, dloc)) gname = label;
             Var* g = nullptr;
             if (gname < table_.size())
                 for (usize i = table_[gname].size(); i-- > 0 && !g;)

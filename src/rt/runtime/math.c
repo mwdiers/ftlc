@@ -306,6 +306,11 @@ int scanf(const char* f, ...) {
   return vscanf(f, ap);
 }
 #endif
+#ifdef __cplusplus
+double __ftl_fn_fabs(double x) { return fabs(x); }
+double __ftl_fn_fmax(double x, double y) { return y != y || (x == x && x > y) ? x : y; }
+double __ftl_fn_fmin(double x, double y) { return y != y || (x == x && x < y) ? x : y; }
+#endif
 long long llabs(long long x) { return x < 0 ? -x : x; }
 #if defined(__x86_64__)
 #define __FTL_LDD

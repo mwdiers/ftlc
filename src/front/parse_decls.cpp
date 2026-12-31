@@ -7621,8 +7621,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         const Entry* te = lookup(to);
         StringView n = interner().name(name), tn = interner().name(to);
         if (!te)
-            for (const auto& [key, label] : lx_.asm_labels)
-                if (label == to) te = lookup(u32(key >> 32));
+            for (const auto& [key, labels] : lx_.asm_labels)
+                if (contains(labels, to, &LexResult::AsmLabel::label)) te = lookup(u32(key >> 32));
         if (!te || te->kind != EntryKind::Var || te->depth != 0 || !static_cast<Var*>(te->p)->global)
             fatal(loc, "'{}' aliased to undefined variable '{}' (the alias target must be defined before)",
                   n, tn);
