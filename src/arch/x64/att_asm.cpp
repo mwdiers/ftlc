@@ -483,6 +483,7 @@ struct Assembler {
             if (c == '-') return ++p, i64(0 - u64(primary()));
             if (c == '+') return ++p, primary();
             if (c == '~') return ++p, ~primary();
+            if (c == '!' && s.substr(p, 2) != "!=") return ++p, primary() == 0;
             if (c == '(') {
                 ++p;
                 i64 v = logic();
@@ -1805,7 +1806,7 @@ struct GasExpander {
         bool vararg = false;
     };
     UnorderedMap<String, Macro> macros;
-    UnorderedMap<String, String> values;
+    UnorderedMap<String, String> values, regs; // regs: the .req names
     StringSet labels;
     Vec<char> conds;
     String cur, err;
@@ -1848,6 +1849,25 @@ struct GasExpander {
         }
         return r;
     }
+    // The .req names among the operands: `dst`, and `dst.16b` of a vector register.
+    String with_regs(StringView s) const {
+        usize k = regs.empty() ? StringView::npos : s.find_first_of(" \t");
+        if (k == StringView::npos) return String(s);
+        String r(s.substr(0, k));
+        for (bool quote = false; k < s.size();) {
+            usize e = k;
+            while (!quote && e < s.size() && word_char(s[e]) && s[e] != '.') ++e;
+            if (e == k) {
+                quote ^= s[k] == '"';
+                r += s[k++];
+                continue;
+            }
+            auto v = k && s[k - 1] == '.' ? regs.end() : regs.find(String(s.substr(k, e - k)));
+            r += v != regs.end() ? StringView(v->second) : s.substr(k, e - k);
+            k = e;
+        }
+        return r;
+    }
     bool taking() const {
         return std::ranges::all_of(conds, [](char c) { return c == 1; });
     }
@@ -1855,14 +1875,51 @@ struct GasExpander {
     void fail(const String& why) {
         if (err.empty()) err = why;
     }
+    // Commas separate arguments or, when there are none, spaces; not inside parentheses or quotes, and not
+    // around an operator: `20 - 8` is one argument.
     static Vec<String> args_of(StringView s) {
+        static constexpr StringView ops = "+-*/%&|^<>=!~";
         Vec<String> out;
-        bool commas = s.find(',') != StringView::npos;
-        for (s = asm_trim(s); !s.empty(); s = asm_trim(s)) {
-            usize e = s.find_first_of(commas ? "," : " \t");
-            out.emplace_back(asm_trim(s.substr(0, e)));
-            s = e == StringView::npos ? StringView() : s.substr(e + 1);
+        auto split = [&](bool commas) {
+            out.clear();
+            usize from = 0;
+            int depth = 0;
+            bool quote = false;
+            for (usize k = 0; k <= s.size(); ++k) {
+                if (k < s.size()) {
+                    char c = s[k];
+                    if (quote && c == '\\') {
+                        ++k;
+                        continue;
+                    }
+                    if (c == '"') quote = !quote;
+                    if (quote) continue;
+                    depth += c == '(' ? 1 : c == ')' && depth ? -1 : 0;
+                    if (depth || (commas ? c != ',' : c != ' ' && c != '\t')) continue;
+                    if (!commas) {
+                        usize next = s.find_first_not_of(" \t", k);
+                        bool binary = ops.contains(s[next]) && (next + 1 == s.size() || s[next + 1] == ' ' || s[next + 1] == '\t'
+                                                                || !StringView("+-~!%").contains(s[next]));
+                        if (binary || (k > from && ops.contains(s[k - 1]))) {
+                            k = next - 1;
+                            continue;
+                        }
+                    }
+                }
+                StringView a = asm_trim(s.substr(from, min(k, s.size()) - from));
+                if (commas ? k < s.size() || !a.empty() : !a.empty()) out.emplace_back(a);
+                from = k + 1;
+            }
+            return out.size();
+        };
+        s = asm_trim(s);
+        bool quote = false, comma = false;
+        int depth = 0;
+        for (char c : s) {
+            quote ^= c == '"';
+            if (!quote) depth += c == '(' ? 1 : c == ')' && depth ? -1 : 0, comma |= c == ',' && !depth;
         }
+        split(comma);
         return out;
     }
 
@@ -1873,16 +1930,22 @@ struct GasExpander {
         StringView arg = sp == StringView::npos ? StringView() : asm_trim(s.substr(sp));
         if (depth) {
             bool m = !macro_name.empty();
-            depth += (m ? d == ".macro" : d == ".rept" || d == ".irp") ? 1 : 0;
+            depth += (m ? d == ".macro" : d == ".rept" || d == ".irp" || d == ".irpc") ? 1 : 0;
             if (d == (m ? ".endm" : ".endr") && --depth == 0) return end_body();
             body.emplace_back(s);
             return;
         }
-        if (d == ".if" || d == ".ifne" || d == ".ifeq" || d == ".ifdef" || d == ".ifndef" || d == ".ifb" || d == ".ifnb") {
+        if (d == ".if" || d == ".ifne" || d == ".ifeq" || d == ".ifdef" || d == ".ifndef" || d == ".ifb" || d == ".ifnb"
+            || d == ".ifc" || d == ".ifnc") {
             i64 v = 0;
             bool def = values.contains(String(arg)) || macros.contains(String(arg)) || labels.contains(String(arg));
             if (d == ".ifdef" || d == ".ifndef") v = def == (d == ".ifdef");
             else if (d == ".ifb" || d == ".ifnb") v = arg.empty() == (d == ".ifb");
+            else if (d == ".ifc" || d == ".ifnc") {
+                usize c = arg.find(',');
+                if (taking() && c == StringView::npos) fail("'" + d + "' needs two strings");
+                v = (asm_trim(arg.substr(0, c)) == (c == StringView::npos ? arg : asm_trim(arg.substr(c + 1)))) == (d == ".ifc");
+            }
             else if (taking() && !value_of(arg, v)) fail("cannot evaluate '" + String(arg) + "' in '" + d + "'");
             conds.push_back(!taking() ? 2 : (d == ".ifeq" ? v == 0 : v != 0) ? 1 : 0);
             return;
@@ -1920,14 +1983,28 @@ struct GasExpander {
             }
             return;
         }
+        if (d == ".error" || d == ".err") return fail(d == ".err" ? "'.err'" : ".error " + String(arg));
+        if (d == ".unreq") return void(regs.erase(String(arg)));
+        if (arg.starts_with(".req") && arg.size() > 4 && (arg[4] == ' ' || arg[4] == '\t')) {
+            String to(asm_trim(arg.substr(4)));
+            if (auto r = regs.find(to); r != regs.end()) to = r->second;
+            regs[d] = to;
+            return;
+        }
         if (d == ".purgem") {
             if (!macros.erase(String(arg))) fail("'.purgem' of no macro '" + String(arg) + "'");
             return;
         }
-        if (d == ".rept" || d == ".irp") {
+        if (d == ".rept" || d == ".irp" || d == ".irpc") {
             depth = 1, body.clear(), macro_name.clear();
             if (d == ".rept" && !value_of(arg, rept)) fail("cannot evaluate '" + String(arg) + "' in '.rept'");
             else if (d == ".rept" && rept < 0) fail("'.rept' with a negative count '" + String(arg) + "'");
+            if (d == ".irpc") {
+                usize c = arg.find_first_of(", \t");
+                irp_param = String(arg.substr(0, c)), irp_values.clear(), rept = -1;
+                for (char x : c == StringView::npos ? StringView() : asm_trim(arg.substr(c + 1)))
+                    if (x != ' ' && x != '\t' && x != ',') irp_values.push_back(String(1, x));
+            }
             if (d == ".irp") {
                 irp_values = args_of(arg);
                 irp_param = irp_values.empty() ? "" : irp_values[0];
@@ -1952,8 +2029,16 @@ struct GasExpander {
             Vec<String> a = args_of(arg);
             const Macro mac = m->second;
             UnorderedMap<String, String> args{{"@", std::to_string(counter++)}, {"()", ""}};
+            Vec<Pair<String, String>> named;
+            erase_if(a, [&](const String& v) {
+                usize eq = v.find('=');
+                if (eq == String::npos || !contains(mac.params, v.substr(0, eq))) return false;
+                named.push_back({v.substr(0, eq), v.substr(eq + 1)});
+                return true;
+            });
             for (usize k = 0; k < mac.params.size(); ++k)
                 args[mac.params[k]] = k < a.size() && !a[k].empty() ? a[k] : mac.defaults[k];
+            for (auto& [n, v] : named) args[n] = v;
             for (usize k = mac.params.size(); mac.vararg && k < a.size() && k > 0; ++k)
                 args[mac.params.back()] += ", " + a[k];
             for (const String& line : mac.body) stmt(with_args(line, args));
@@ -1962,7 +2047,7 @@ struct GasExpander {
         if (usize c = s.find(':'); c != StringView::npos && c > 0 && std::all_of(s.begin(), s.begin() + c, word_char))
             labels.emplace(s.substr(0, c));
         if (!cur.empty()) cur += "; ";
-        cur += substitute(s);
+        cur += substitute(with_regs(s));
     }
     static String with_args(StringView l, const UnorderedMap<String, String>& args) {
         String r;
@@ -2000,7 +2085,7 @@ struct GasExpander {
         for (i64 k = 0; err.empty() && (count >= 0 ? k < count : k < i64(vals.size())); ++k) {
             if ((repeated += each) > max_repeated) return too_many();
             for (const String& l : b)
-                stmt(count >= 0 ? l : with_args(l, {{param, vals[k]}}));
+                stmt(count >= 0 ? l : with_args(l, {{param, vals[k]}, {"()", ""}}));
         }
     }
 };

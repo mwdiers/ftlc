@@ -1049,8 +1049,7 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
         bool c_fn = false, missing = false;
     };
     SrcLoc where = af.loc;
-    auto target = [&](const String& name) {
-        Target t;
+    auto find_symbol = [&](const String& name, Target& t) {
         u32 sym = interner().intern(name);
         need_decl(sym);
         if (auto d = af.data.find(name); d != af.data.end())
@@ -1062,9 +1061,18 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
         else if (e && e->kind == EntryKind::Func) t.fn = static_cast<Func*>(e->p), t.c_fn = true;
         else if (auto a = asm_symbol_funcs_.find(sym); a != asm_symbol_funcs_.end())
             t.fn = a->second, t.c_fn = true;
+        else if (auto h = unit_hidden_vars_.find(sym); h != unit_hidden_vars_.end() && h->second->global) t.var = h->second;
         else if (Func* r = runtime_func(name)) t.fn = r, t.c_fn = true;
-        else if (parse_setup.main_optional) t.missing = true, prog_.asm_undefs.push_back(sym);
+        else return false;
+        return true;
+    };
+    auto target = [&](const String& name) {
+        Target t;
+        if (find_symbol(name, t)) {}
+        else if (parse_setup.main_optional) t.missing = true, prog_.asm_undefs.push_back(interner().intern(name));
         else fatal(where, "assembly: '{}' is not defined: include its header in one of the C files", name);
+        if (t.var && t.var->undefined && !t.var->has_init && !t.var->weak_undef && !parse_setup.main_optional)
+            fatal(where, "assembly: '{}' is declared but never defined", name);
         void* p = t.var ? static_cast<void*>(t.var) : t.c_fn ? static_cast<void*>(t.fn) : nullptr;
         auto local = [&](const Vec<Pair<u32, void*>>& v) {
             return any_of(v, [&](auto& e) { return e.second == p; });
