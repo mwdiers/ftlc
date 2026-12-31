@@ -543,7 +543,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (l >= 0) used_mask_ |= RegMask{1} << l;
         remat_.assign(usize(f_.next_id), 0);
         for (Inst* i : insts_of(f_))
-            if (rematerializable(i) && skip_[i->id] == Fold::None && is_slot(loc_[i->id]))
+            if ((rematerializable(i) || i->op == Op::Alloca) && skip_[i->id] == Fold::None && is_slot(loc_[i->id]))
                 skip_[i->id] = Fold::Remat, remat_[i->id] = RematValue;
         if (!opt_) return;
         if (any_split_)
@@ -2214,6 +2214,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         out_area = (out_area + 15) & ~u64{15};
         u64 rec = record_ ? 16 : 0;
         u64 base = align_ > 16 ? out_area : out_area + rec + saved, off = 0;
+        // ldp and stp reach 504 bytes: spilled values go below the locals if that lets them all be read in pairs.
+        u64 spills = u64(slot_ * n_spills_);
+        bool spills_first = base + spills <= 512;
+        if (spills_first) spill_off_ = i64(base), off = spills;
         for (Inst* i : insts_of(f_)) {
             if (i->dead || i->op != Op::Alloca) continue;
             u64 al = max<u64>(i->align(), 8);
@@ -2222,8 +2226,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             off += max<u64>(u64(i->imm), 1);
         }
         off = (off + slot_ - 1) & ~u64(slot_ - 1);
-        spill_off_ = i64(base + off);
-        u64 locals = (off + u64(slot_ * n_spills_) + 15) & ~u64{15};
+        if (!spills_first) spill_off_ = i64(base + off), off += spills;
+        u64 locals = (off + 15) & ~u64{15};
         if (locals >= u64{1} << 31) fatal("stack frame of '{}' exceeds 2 GiB", codegen_fn);
         upper_ = rec + saved + (align_ > 16 ? 0 : locals);
         lower_ = out_area + (align_ > 16 ? locals + align_ : 0);
@@ -3193,7 +3197,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         Inst* x = a->ops[1];
         bool konst = x->op == Op::Const && skip_[x->id] == Fold::Remat;
         if (konst && paged(base)) return page(base, x->imm);
-        Addr r = base->op == Op::Alloca && skip_[base->id] == Fold::Remat ? Addr{.base = SP, .off = alloca_off_[base->id]} : Addr{Rn(base, S1)};
+        Addr r = konst && base->op == Op::Alloca && skip_[base->id] == Fold::Remat ? Addr{.base = SP, .off = alloca_off_[base->id]} : Addr{Rn(base, S1)};
         if (konst) {
             r.off += x->imm;
             return r;

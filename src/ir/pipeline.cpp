@@ -648,6 +648,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             if (compare_tested_bits(f)) eliminate_dead_code(f);
     }
     realign_locals(f);
+    if (level > 0) recompute_offsets(f);
     if (!f.switches.empty()) lower_switches(f, target_has_jump_tables), canonicalize_constants(f);
     compute_rpo(f);
 #ifdef FTL_CHECKED

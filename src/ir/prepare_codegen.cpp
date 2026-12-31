@@ -387,4 +387,55 @@ void realign_locals(Function& f) {
     }
 }
 
+// A pointer plus a constant, kept across a call, takes a register that the call preserves or a stack slot. As an
+// argument or an address, adding the constant again costs no more than reading the kept value.
+void recompute_offsets(Function& f) {
+    if (arch_info.arch == Arch::Wasm || !any_inst(f, [](const Inst* i) { return i->op == Op::Call; })) return;
+    compute_rpo(f);
+    compute_dominators(f);
+    UseLists uses;
+    uses.build(f);
+    auto free_use = [&](const Inst* u, const Inst* v) {
+        i64 k = v->ops[1]->imm;
+        if (u->op == Op::Call) return arch_info.arch == Arch::A64 ? k > -4096 && k < 4096 : k == i64(i32(k));
+        if ((u->op != Op::Load && u->op != Op::Store) || u->ops[0] != v || (u->op == Op::Store && u->ops[1] == v)) return false;
+        if (arch_info.arch != Arch::A64) return k == i64(i32(k));
+        i64 size = ty_size(u->mem != Ty::None ? u->mem : u->op == Op::Load ? u->ty : u->ops[1]->ty);
+        return k >= -256 && (k < 256 || (k % size == 0 && k < 4096 * size));
+    };
+    auto kept_over_call = [&](const Inst* v) {
+        usize left = 0;
+        for (const Inst* u : uses.of(v)) {
+            if (u->block != v->block) return true;
+            ++left;
+        }
+        const Vec<Inst*>& in = v->block->insts;
+        for (usize k = v->block->index_of(v) + 1; k < in.size(); ++k) {
+            left -= min(left, usize(count_if(in[k]->ops, [&](const Inst* o) { return o == v; })));
+            if (!left) return false;
+            if (in[k]->op == Op::Call) return true;
+        }
+        return false;
+    };
+    auto needed_later = [&](const Inst* base, const Block* b, const Inst* v) {
+        for (const Inst* u : uses.of(base))
+            if (u != v && u->op != Op::Phi && u->block != b && dominates(b, u->block)) return true;
+        return base->op == Op::Alloca;
+    };
+    Vec<Pair<Inst*, Inst*>> found;
+    for (Inst* v : insts_of(f)) {
+        if (v->op != Op::Add || v->ty != Ty::I64 || !v->ops[1]->is_const() || v->ops[0]->is_const()) continue;
+        bool any = false, all = true;
+        for (const Inst* u : uses.of(v))
+            if (free_use(u, v)) any = true;
+            else all = false;
+        if (!any || !kept_over_call(v)) continue;
+        for (Inst* u : uses.of(v))
+            if (free_use(u, v) && (all || needed_later(v->ops[0], u->block, v))) found.push_back({v, u});
+    }
+    for (auto [v, u] : found)
+        if (contains(u->ops, v)) replace_operand(u, v, IRBuilder(f).before(u).make(Op::Add, Ty::I64, {v->ops[0], v->ops[1]}));
+    if (!found.empty()) eliminate_dead_code(f);
+}
+
 }

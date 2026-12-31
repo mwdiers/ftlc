@@ -62,6 +62,7 @@ bool peel_hot_cases(Function& f);
 bool tighten_switches(const Module& m, Function& f);
 void lower_switches(Function& f, bool keep_dense = false);
 void realign_locals(Function& f);
+void recompute_offsets(Function& f);
 [[nodiscard]] bool dense_switch(
     const Function& f, const Inst* t
 );
