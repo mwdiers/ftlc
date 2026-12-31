@@ -2634,14 +2634,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void find_forwarders() {
         usize nb = f_.blocks.size();
         auto empty = [&](Block* b) {
-            if (b->id == 0 || b->insts.size() != 1 || b->insts[0]->op != Op::Br) return false;
+            if (b->id == 0 || b->insts.empty() || b->insts.back()->op != Op::Br) return false;
+            for (const Inst* i : b->insts) {
+                if (i->op != Op::Phi && i != b->insts.back()) return false;
+                if (any_def_slot_ && def_slot_[i->id] != no_loc) return false;
+                if (!seg_at_.empty() && !seg_at_[i->id].empty()) return false;
+            }
             if (wrap_ && (wrap_roots_[b->id] || restore_at_[b->id])) return false;
             if (!pre_loads_.empty() && !pre_loads_[b->id].empty()) return false;
             if (find(tables_, b->id, &TableBase::pre) != tables_.end()) return false;
             if (!entry_loads_.empty() && !entry_loads_[b->id].empty()) return false;
             Vec<PMove> moves;
             if (!frame_join(b)) plan_moves(b, b->succs[0], moves);
-            if (moves_at_entry(b)) split_moves(b->preds[0], b, moves);
+            if (moves_at_entry(b)) plan_moves(b->preds[0], b, moves);
             return moves.empty();
         };
         fwd_.assign(nb, nullptr);
