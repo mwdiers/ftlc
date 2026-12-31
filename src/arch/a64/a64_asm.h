@@ -241,7 +241,7 @@ inline u32 vop3(VOp3 op, u32 dbl, u32 rd, u32 rn, u32 rm) { return u32(op) | dbl
 inline u32 vfsqrt(u32 dbl, u32 rd, u32 rn) { return 0x6EA1F800u | dbl << 22 | rn << 5 | rd; }
 inline u32 vfmisc(u32 word, u32 dbl, u32 rd, u32 rn) { return word | dbl << 22 | rn << 5 | rd; }
 constexpr u32 vfabs = 0x4EA0F800, vfneg = 0x6EA0F800, vscvtf = 0x4E21D800, vfcvtzs = 0x4EA1B800;
-constexpr u32 vfmla = 0x4E20CC00, vfcmgt = 0x6EA0E400, vfcmge = 0x6E20E400, vfcmeq = 0x4E20E400;
+constexpr u32 vfmla = 0x4E20CC00, vfmls = 0x4EA0CC00, vfcmgt = 0x6EA0E400, vfcmge = 0x6E20E400, vfcmeq = 0x4E20E400;
 inline u32 vf3(u32 word, u32 dbl, u32 rd, u32 rn, u32 rm) { return word | dbl << 22 | rm << 16 | rn << 5 | rd; }
 inline u32 vfmul_lane0(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4F809000u | dbl << 22 | rm << 16 | rn << 5 | rd; }
 inline u32 vmov(u32 rd, u32 rn) { return vop3(VOp3::Orr, 0, rd, rn, rn); }

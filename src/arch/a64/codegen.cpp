@@ -2177,10 +2177,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
-                if (!floats) break;
-                if (i->dead || !is_fp(i->ty) || !sole_use(i, b) || !std::ranges::all_of(i->ops, plain)) continue;
+                bool lanes = i->op == Op::FNeg && (i->ty == Ty::V128 || i->ty == Ty::V2F64);
+                if (!floats && !lanes) continue;
+                if (i->dead || (!lanes && !is_fp(i->ty)) || !sole_use(i, b) || !std::ranges::all_of(i->ops, plain)) continue;
                 const Inst* u = uses_[i->id][0];
-                if (skip_[u->id] != Fold::None || u->ty != i->ty) continue;
+                if (skip_[u->id] != Fold::None || u->ty != i->ty || (lanes && (u->mem != i->mem || u->ops[0] != i || u->ops[1] == i))) continue;
                 if ((i->op == Op::FMul && u->op == Op::FNeg) || (i->op == Op::FSub && u->op == Op::FAbs) || (i->op == Op::FNeg && u->op == Op::FFma))
                     fold_reader(i, Fold::Operand);
             }
@@ -4587,8 +4588,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.ins(i->op == Op::FMin ? vf3(vfcmgt, dbl, q, b, a) : vf3(vfcmgt, dbl, q, a, b));
             a_.ins(d == b ? vbit(d, a, q) : d == a ? vbif(d, b, q) : vbsl(q, a, b));
         } else if (lanes && i->op == Op::FFma) {
-            u32 a = F(x, FS1), b = F(i->ops[1], FS2), acc = F(i->ops[2], FS0);
-            vec_accumulate(d, acc, a, b, [&](u32 r) { a_.ins(vf3(vfmla, dbl, r, a, b)); });
+            bool minus = skip_[x->id] == Fold::Operand;
+            u32 a = F(minus ? x->ops[0] : x, FS1), b = F(i->ops[1], FS2), acc = F(i->ops[2], FS0);
+            vec_accumulate(d, acc, a, b, [&](u32 r) { a_.ins(vf3(minus ? vfmls : vfmla, dbl, r, a, b)); });
         } else if (i->ty == Ty::V128 && i->ops.size() == 2 && i->mem >= Ty::I8 && i->mem <= Ty::I64) {
             vec_int(i, d);
         } else {
