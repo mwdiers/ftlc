@@ -50,8 +50,8 @@ static i64 back_edge_step(const Block* h, const Inst* iv) {
     return step;
 }
 
-Inst* carried_phi(Function& f, Block* h, Block* pre, Inst* iv, const AddrForm& at, i64 off, Ty ty, u8 tbaa,
-                  auto inside, auto carried) {
+Inst* carried_phi(Function& f, Block* h, Block* pre, Inst* iv, const AddrForm& at, i64 off, Ty vty, Ty ty,
+                  u8 tbaa, auto inside, auto carried) {
     IRBuilder b = IRBuilder(f).before_terminator(pre);
     Inst* start = iv->ops[pred_index(h, pre)];
     if (iv->ty == Ty::I32) {
@@ -59,10 +59,10 @@ Inst* carried_phi(Function& f, Block* h, Block* pre, Inst* iv, const AddrForm& a
         off = 0;
     }
     Inst* scaled = b.make(Op::Mul, Ty::I64, {start, b.constant(Ty::I64, at.scale)});
-    Inst* first = b.load(lp_value_ty(ty), ty, b.offset(b.make(Op::Add, Ty::I64, {at.base, scaled}), off));
+    Inst* first = b.load(vty, ty, b.offset(b.make(Op::Add, Ty::I64, {at.base, scaled}), off));
     first->tbaa = tbaa;
     touch(first);
-    Inst* phi = IRBuilder(f).at_index(h, 0).make(Op::Phi, lp_value_ty(ty));
+    Inst* phi = IRBuilder(f).at_index(h, 0).make(Op::Phi, vty);
     for (Block* p : h->preds) add_operand(phi, inside(p) ? carried(p) : first);
     return phi;
 }
@@ -76,6 +76,8 @@ void replace_later(const Function& f, const Vec<Block*>& body, Vec<Inst*>& repl,
         for (Inst* i : x->insts) map_operands(i, [&](Inst* o) { return replaced(o) ? to : o; });
     }
 }
+// A float in memory may still be a double here: floats are only narrowed later.
+static bool holds(Ty v, Ty mem) { return v == lp_value_ty(mem) || (v == Ty::F64 && mem == Ty::F32); }
 
 template <class Inside, class Outside>
 bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>& latches, const Vec<Block*>& body,
@@ -90,7 +92,7 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
             if (writes_unknown_memory(i)) ok = false;
             if (i->op != Op::Store || !ok) continue;
             AddrForm fa = carried_form(i->ops[0]);
-            if (!iv && fa.idx && fa.idx->op == Op::Phi && fa.idx->block == h && outside_def(fa.base) && lp_width(i->mem) && i->ops[1]->ty == lp_value_ty(i->mem)) {
+            if (!iv && fa.idx && fa.idx->op == Op::Phi && fa.idx->block == h && outside_def(fa.base) && lp_width(i->mem) && holds(i->ops[1]->ty, i->mem)) {
                 iv = fa.idx, at = fa, ty = i->mem;
                 step = back_edge_step(h, iv);
                 if (!step) ok = false;
@@ -99,7 +101,6 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
     if (!ok || !iv) return false;
     i64 dist = 0;
     u32 w = lp_width(ty);
-    const Ty vty = lp_value_ty(ty);
     if (__builtin_mul_overflow(at.scale, step, &dist) || dist <= -64 || std::abs(dist) < i64(w) || dist >= 64)
         return false;
     auto same = [&](const AddrForm& fa) {
@@ -110,15 +111,17 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
         for (Inst* i : x->insts)
             if (i->op == Op::Store) {
                 if (same(carried_form(i->ops[0]))) {
-                    ok = ok && i->mem == ty && i->ops[1]->ty == vty;
+                    ok = ok && i->mem == ty && holds(i->ops[1]->ty, ty);
                     stores.push_back(i);
                 }
-            } else if (i->op == Op::Load && i->ty == vty && i->mem == ty) {
+            } else if (i->op == Op::Load && holds(i->ty, ty) && i->mem == ty) {
                 AddrForm fa = carried_form(i->ops[0]);
                 if (fa.base == at.base && fa.idx == iv && fa.scale == at.scale && fa.off == at.off - dist)
                     loads.push_back(i);
             }
     if (!ok || loads.empty()) return false;
+    const Ty vty = loads[0]->ty;
+    if (!std::ranges::all_of(loads, [&](const Inst* l) { return l->ty == vty; })) return false;
     Vec<u8> stops;
     Vec<Block*> exiting = exiting_blocks(body, inside);
     if (none_of(loads, [&](const Inst* l) { return runs_first(l, h, body, latches, exiting, stops); }))
@@ -131,6 +134,7 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
             }
     Inst* differ = pre->insts.back();
     UnorderedMap<Block*, Inst*> out;
+    UnorderedMap<const Inst*, Inst*> reloaded; // what a load after the store gives: a float is rounded
     auto walk = [&](bool make) {
         out.clear();
         for (Block* x : body) {
@@ -146,7 +150,7 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
                 }
             }
             for (Inst* i : x->insts)
-                if (i->op == Op::Store && contains(stores, i)) v = i->ops[1];
+                if (i->op == Op::Store && contains(stores, i)) v = make && ty == Ty::F32 ? reloaded[i] : i->ops[1];
             out[x] = v;
             for (Block* s : x->succs) ok = ok && (inside(s) || v);
         }
@@ -154,10 +158,16 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
     };
     walk(false);
     if (!ok) return false;
+    for (Inst* s : stores) {
+        if (ty != Ty::F32) break;
+        IRBuilder b = IRBuilder(f).before(s);
+        if (s->ops[1]->ty == Ty::F64) set_operand(s, 1, b.make(Op::FTrunc, Ty::F32, {s->ops[1]}));
+        reloaded[s] = vty == Ty::F64 ? b.make(Op::FExt, Ty::F64, {s->ops[1]}) : s->ops[1];
+    }
     walk(true);
-    Inst* phi = carried_phi(f, h, pre, iv, at, at.off - dist, ty, loads[0]->tbaa, inside,
+    Inst* phi = carried_phi(f, h, pre, iv, at, at.off - dist, vty, ty, loads[0]->tbaa, inside,
                             [&](Block* p) { return out[p]; });
-    if (vty != ty) {
+    if (ty == Ty::I8 || ty == Ty::I16) {
         for (Inst* l : loads) {
             l->set_op(ty == Ty::I8 ? l->mem_signed ? Op::SExt8 : Op::ZExt8 : l->mem_signed ? Op::SExt16 : Op::ZExt16);
             set_operands(l, {phi});
@@ -220,7 +230,7 @@ bool reuse_carried_loads(Function& f, Block* h, Block* pre, const Vec<Block*>& l
         bool ok = true;
         for (Inst* s : stores) ok = ok && tbaa_disjoint(s, l1) && tbaa_disjoint(s, l2);
         if (!ok) continue;
-        Inst* phi = carried_phi(f, h, pre, x2, f2, f2.off, l2->ty, l2->tbaa, inside, [&](Block*) { return l1; });
+        Inst* phi = carried_phi(f, h, pre, x2, f2, f2.off, l2->ty, l2->ty, l2->tbaa, inside, [&](Block*) { return l1; });
         replace_later(f, body, repl, {l2}, phi);
         ++reused;
         changed = true;
