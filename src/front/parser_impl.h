@@ -1746,6 +1746,13 @@ class Parser : TokenCursor, ParseState, SoftState {
     void out_of_class_body(Type* cls, u32 name, Type* fty, Vec<Var*>& params, usize decl_from = 0, bool is_inline = false);
     LexResult::AttrRec attrs_in(usize from, usize to) const;
     u16 declaration_attrs(Func* f, usize from, usize to);
+    u32 written_alignment(usize from, usize to);
+    void align_function(Func* f, const LexResult::AttrRec& a, usize from, usize to);
+    // A member of a class template that is defined outside of it.
+    void align_from_definition(Func* f, usize from) {
+        if (!lx_.attrs.empty() && !in_runtime()) align_function(f, attrs_in(from, SIZE_MAX), from, SIZE_MAX);
+    }
+    usize aligned_special_member(u32 ctor_name) const;
     void lambda_isa(Func* f, const Func* outer, usize from, usize to);
     u16 declaration_attrs(Func* f, usize from) { return declaration_attrs(f, from, pos_); }
     UnorderedMap<const Func*, const String*> attr_msg_;

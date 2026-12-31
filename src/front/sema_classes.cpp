@@ -669,6 +669,7 @@ LexResult::AttrRec Parser::attrs_in(usize from, usize to) const {
         r.at = it->at;
         r.fn |= it->fn;
         r.align = max(r.align, it->align);
+        r.aligned |= it->aligned;
         r.nonnull |= it->nonnull;
         r.isa |= it->isa;
         auto take = [](u32& to, u32 v) { to = v ? v : to; };
@@ -677,6 +678,54 @@ LexResult::AttrRec Parser::attrs_in(usize from, usize to) const {
         take(r.init_fn[0], it->init_fn[0]), take(r.init_fn[1], it->init_fn[1]);
     }
     return r;
+}
+
+// __attribute__((aligned(N))) became alignas(N) at the start of the declaration, where variables get it from.
+u32 Parser::written_alignment(usize from, usize to) {
+    usize back = pos_;
+    u32 al = 0;
+    for (usize k = from; k < to && k + 1 < toks_.size(); ++k) {
+        Tok x = toks_[k].kind;
+        if (x == Tok::Semi || x == Tok::LazyBody || x == Tok::LBrace) break;
+        bool found = x == Tok::Ident && (toks_[k].sym == S_alignas || toks_[k].sym == S__Alignas) && toks_[k + 1].kind == Tok::LParen;
+        if (!found && x != Tok::LParen && x != Tok::LBrack) continue;
+        usize end = closer(found ? k + 1 : k);
+        if (found) {
+            pos_ = k + 2;
+            i64 a = alignas_operand();
+            check_alignment(a, toks_[k].loc());
+            al = max(al, u32(a));
+        }
+        k = end;
+    }
+    pos_ = back;
+    return al;
+}
+
+// Behind an alignas(...) that leads to a constructor, a destructor or a conversion function, which have no type to read it with, or
+// to a friend.
+usize Parser::aligned_special_member(u32 ctor_name) const {
+    auto align_at = [&](usize k) {
+        return toks_[k].kind == Tok::Ident && (toks_[k].sym == S_alignas || toks_[k].sym == S__Alignas) && toks_[k + 1].kind == Tok::LParen;
+    };
+    if (!cxx() || !align_at(pos_)) return 0;
+    usize behind = closer(pos_ + 1) + 1, k = behind;
+    for (;; ++k) {
+        const Token& t = toks_[k];
+        bool words = t.kind == Tok::Ident && (t.sym == S_virtual || t.sym == S_explicit || t.sym == S_consteval);
+        if (align_at(k) || (words && toks_[k + 1].kind == Tok::LParen)) k = closer(k + 1);
+        else if (!words && t.kind != Tok::KwInline && t.kind != Tok::KwConstexpr) break;
+    }
+    const Token& t = toks_[k];
+    bool special = t.kind == Tok::Tilde || (t.kind == Tok::Ident && (t.sym == S_operator || t.sym == S_friend))
+        || (t.kind == Tok::Ident && t.sym == ctor_name && toks_[k + 1].kind == Tok::LParen);
+    return special ? behind : 0;
+}
+
+void Parser::align_function(Func* f, const LexResult::AttrRec& a, usize from, usize to) {
+    u32 al = a.aligned ? max(a.align, written_alignment(from, to)) : a.align;
+    if (al > 4096) fatal(toks_[from].loc(), "a function alignment above 4096 is not supported by FTLC yet");
+    if (al) prog_.fn_align[f] = max(prog_.fn_align[f], al);
 }
 
 u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
@@ -688,7 +737,7 @@ u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
     f->attrs |= u16(a.fn & ~FnAttr::AlwaysInline);
     if (a.format) format_attr_[f] = a.format;
     if (a.msg && (a.fn & (FnAttr::NoDiscard | FnAttr::Deprecated))) attr_msg_[f] = &lx_.attr_texts[a.msg - 1];
-    if (a.align) prog_.fn_align[f] = max(prog_.fn_align[f], a.align);
+    align_function(f, a, from, to);
     if (a.nonnull) prog_.fn_nonnull[f] |= a.nonnull;
     if (tu_main_lines_ && !f->cls && ((a.fn & TuFacts::mask) || a.nonnull))
         tu_facts_.push_back({f, tu_count_, parse_setup.line_reads ? read_of_line(toks_[from].loc().line) : 0,
@@ -2675,6 +2724,9 @@ Type* Parser::class_body(Type* st, u32 name) {
             else if (is_ident(S_virtual)) is_virtual = true;
             else if (is_ident(S_explicit)) {
                 is_explicit = explicit_spec();
+                continue;
+            } else if (usize e = aligned_special_member(ctor_name)) {
+                pos_ = e;
                 continue;
             } else if (is_ident(S_friend)) is_friend = true;
             else if (is(Tok::KwStatic)) is_static = true;
