@@ -129,6 +129,8 @@ Inst* guard_trip_wrap(Function& f, Block* g, Inst* ok, Inst* bound, Inst* start)
 Inst* guard_walk_trip(Function& f, Block* g, Inst* d, i64 step, i64 count, Inst** elems = nullptr);
 int unroll_loops(Function& f, void (*fold_copies)(Function&));
 bool reduce_counter_products(Function& f);
+bool walk_single_addresses(Function& f);
+bool walk_ahead_of_branches(Function& f);
 bool rebase_latch_counters(Function& f);
 bool fill_loops_as_memset(Function& f, Function* memset_fn, Function* memmove_fn);
 bool merge_loop_entries(Function& f, usize max_insts = 0);

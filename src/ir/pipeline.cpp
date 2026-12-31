@@ -567,6 +567,10 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (split_combined_stores(f)) eliminate_dead_code(f);
         if (split_reloaded_copies(f)) eliminate_dead_code(f);
         if (GATED(loops, reduce_counter_products(f))) eliminate_dead_code(f);
+        if constexpr (arch_info.arch == Arch::A64) {
+            GATED(loops, walk_single_addresses(f));
+            GATED(loops, walk_ahead_of_branches(f));
+        }
         GATED(loops, rebase_latch_counters(f));
         bool exts = false, low_halves = false;
         fold_load_extensions(f, exts, low_halves);
