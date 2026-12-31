@@ -2174,6 +2174,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (other->op == Op::Const && skip_[other->id] == Fold::Remat && !ubfx) continue;
                 fold_reader(i, Fold::Operand);
                 if (add_sub) fold_scaled(i, b);
+                // x & ~(y >> n), also written x & (~y >> n), is one instruction
+                Inst* in = i->ops[0];
+                bool pair = i->op == Op::Not ? (in->op == Op::Shl || in->op == Op::Shr || in->op == Op::Sar) && in->ops[1]->op == Op::Const
+                                             : i->op == Op::Sar && in->op == Op::Not;
+                if (logic && pair && !bitfield(u, i) && in->ty == i->ty && !chain_[in->id] && sole_use(in, b) && plain(in->ops[0]))
+                    fold_reader(in, Fold::Operand);
             }
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
@@ -3468,10 +3474,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 add_sub_operand(i->op == Op::Sub, sf, d, x, y);
                 return done(i, d);
             }
-            u32 rx = R(x, S0), rz = R(y->ops[0], S1);
-            auto [kind, amt] = y->op == Op::Not ? Pair<u32, u32>{0, 0} : shift_of(y);
+            const Inst* in = skip_[y->ops[0]->id] == Fold::Operand ? y->ops[0] : nullptr;
+            const Inst* shift = y->op == Op::Not ? in : y;
+            u32 rx = R(x, S0), rz = R(in ? in->ops[0] : y->ops[0], S1);
+            auto [kind, amt] = shift ? shift_of(shift) : Pair<u32, u32>{0, 0};
             Logic lop = i->op == Op::And ? Logic::And : i->op == Op::Or ? Logic::Orr : Logic::Eor;
-            a_.ins(logic_reg(lop, sf, d, rx, rz, y->op == Op::Not, kind, amt));
+            a_.ins(logic_reg(lop, sf, d, rx, rz, shift != y || in, kind, amt));
             return done(i, d);
         }
         if (y->op == Op::Const) {
