@@ -3049,11 +3049,14 @@ class Lowerer {
                     return p;
                 }
                 return addr(e->a);
-            case ExprKind::Neg:
+            case ExprKind::Neg: {
                 if (e->ty->is_float()) return emit(Op::FNeg, Ty::F64, {value(e->a)});
                 if (ub_ && ub_signed_int(e->ty) && san(SanSignedOverflow)) [[unlikely]]
                     return ub_neg(e);
-                return narrow_bitint(emit(Op::Neg, value_ty(e->ty), {value(e->a)}), e->ty);
+                Inst* r = emit(Op::Neg, value_ty(e->ty), {value(e->a)});
+                r->nsw = !signed_wrap && r->ty == Ty::I32 && !e->ty->is_unsigned();
+                return narrow_bitint(r, e->ty);
+            }
             case ExprKind::BitNot: return narrow_bitint(emit(Op::Not, value_ty(e->ty), {value(e->a)}), e->ty);
             case ExprKind::LogNot: return zero_test(value(e->a), true);
             case ExprKind::Add: case ExprKind::Sub: case ExprKind::Mul: case ExprKind::Div:
