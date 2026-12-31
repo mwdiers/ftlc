@@ -348,7 +348,15 @@ class Promoter {
 
     bool may_clobber(const AliasInfo& ai, Inst* x, Inst* a, u32 w, u8 tb, bool sinks) const {
         i32 ca = ai.class_of(a);
-        if (x->op == Op::VMem) return !is_prefetch(x);
+        if (x->op == Op::VMem) {
+            if (is_prefetch(x)) return false;
+            if (arch_info.arch == Arch::A64) {
+                if (arm_form(x->imm) == ArmForm::Unary && x->ops.size() == 2)
+                    return !ai.disjoint(a, x->ops[0]) || (sinks && !ai.disjoint(a, x->ops[1]));
+                if (arm_form(x->imm) == ArmForm::Tied && !x->ops.empty()) return !ai.disjoint(a, x->ops[0]);
+            }
+            return true;
+        }
         if ((x->op == Op::Load || (x->op == Op::Store && !sinks)) && tbaa_disjoint_classes(tb, x->tbaa)) {
             AddrForm fa = address_form(a), fb = address_form(x->ops[0]);
             i64 wb = i64(ty_size(x->mem));

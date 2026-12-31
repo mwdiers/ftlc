@@ -277,6 +277,15 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
+    // A lane or immediate of <arm_neon.h>: an error in unused functions too, which are not lowered.
+    if (static const u32 vnimm = interner().intern("__builtin_ftl_vnimm"); f->name == vnimm && !in_pattern_ && !unevaluated()) {
+        i64 v, lo, hi;
+        if (!constant_int(args[0], &v) && !const_eval(args[0], &v))
+            fatal(args[0]->loc, "a lane or immediate argument of a NEON intrinsic must be an integer constant");
+        if (constant_int(args[1], &lo) && constant_int(args[2], &hi) && (v < lo || v > hi))
+            fatal(args[0]->loc, "argument value {} is outside the valid range [{}, {}]", v, lo, hi);
+        args[0] = int_lit(v, args[0]->ty, args[0]->loc);
+    }
     if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {
         note_exc_first();
@@ -1010,7 +1019,7 @@ bool Parser::is_rvalue(Expr* e) const {
 }
 
 bool Parser::vec_mask_to(Type* to, const Expr* e) const {
-    return is_gnu_vector(to) && is_gnu_vector(e->ty) && to->sd != e->ty->sd && to->size == e->ty->size
+    return (is_gnu_vector(to) || is_neon_vector(to)) && is_gnu_vector(e->ty) && to->sd != e->ty->sd && to->size == e->ty->size
         && vec_masks_.contains(e);
 }
 
@@ -1085,7 +1094,7 @@ bool Parser::vec_differs_in_sign(Type* a, Type* b) const {
 }
 
 bool Parser::is_vector_like(Type* t) const {
-    if (is_gnu_vector(t)) return true;
+    if (is_gnu_vector(t) || is_neon_vector(t)) return true;
     return t->is_struct() && !t->sd->user_class && (t->size == 16 || t->size == 32 || t->size == 64)
         && interner().name(t->sd->name).starts_with("__m");
 }
@@ -1696,6 +1705,16 @@ bool Parser::effect_free(const Expr* e) {
 }
 
 Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc) {
+    if (is_neon_vector(l->ty) || is_neon_vector(r->ty)) {
+        if (cxx() && (!is_vec(l->ty) || !is_vec(r->ty)))
+            if (Expr* u = user_operator(op_name(op), {l, r}, loc)) return u;
+        // Between two of one type the result has that type, but a comparison's is a mask of integers.
+        Type* back = same_type(l->ty, r->ty) && !(op >= ExprKind::Eq && op <= ExprKind::Ge) ? unqual(l->ty) : nullptr;
+        auto plain = [&](Expr* x) { return is_neon_vector(x->ty) ? cast(x, intrinsic_vector(x->ty, loc)) : x; };
+        l = plain(l), r = plain(r);
+        Expr* x = vec_binary(op, l, r, loc);
+        return back ? cast(x, back) : x;
+    }
     if (is_gnu_vector(l->ty) || is_gnu_vector(r->ty)) return vec_binary(op, l, r, loc);
     if (Type* v = l->ty->is_struct() && (op <= ExprKind::Div || op >= ExprKind::BitAnd) && op <= ExprKind::BitXor
             && same_type(l->ty, r->ty) ? intrinsic_vector(l->ty, loc) : nullptr) {

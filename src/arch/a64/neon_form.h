@@ -24,6 +24,7 @@ struct NeonForm {
 
 [[nodiscard]] constexpr NeonForm neon_form(i64 enc) {
     using F = NeonForm;
+    if (enc & vop_arm) return {};
     if ((enc & vop_neon) == vop_neon) {
         u32 u = enc >> 7 & 1, size = enc >> 5 & 3, opc = enc & 31, kind = enc >> vop_map_shift & 3;
         if (kind == 0) return {F::Bin, u8(size), 0, u != 0, neon_same(u, size, opc)};

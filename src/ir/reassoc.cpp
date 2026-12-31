@@ -14,7 +14,7 @@ constexpr usize max_leaves = 64;
 
 bool assoc_vop(i64 enc) {
     if (enc & (vop_has_imm | vop_ext_form | vop_unary | vop_rev | vop_is4 | vop_xmm0 | vop_kmask | vop_kzero
-               | vop_kdst | vop_ksrc | vop_dst_src | vop_er))
+               | vop_kdst | vop_ksrc | vop_dst_src | vop_er | vop_arm))
         return false;
     if (((enc >> vop_prefix_shift) & 3) != 0) return false;
     bool d256 = (enc & vop_d256) != 0, d512 = (enc & vop_d512) != 0;

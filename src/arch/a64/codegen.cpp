@@ -23,7 +23,7 @@ thread_local const char* codegen_fn = "?";
 
 constexpr u32 X0 = 0, X8 = 8, T0 = 9, T1 = 10;
 constexpr u32 S0 = 15, S1 = 16, S2 = 17;
-constexpr u32 FS0 = 29, FS1 = 30, FS2 = 31;
+constexpr u32 FS3 = 28, FS0 = 29, FS1 = 30, FS2 = 31;
 constexpr i32 V = 32;
 constexpr u32 X18 = 18;
 i32 lse_global = -1;
@@ -205,7 +205,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
     u32 align_ = 16;
     bool frame_ = false, record_ = true;
     bool may_tail_ = false;
-    bool facts_ = false, has_call_ = false, needs_fp_ = false, lr_temp_ = false;
+    bool facts_ = false, has_call_ = false, has_any_call_ = false, needs_fs3_ = false, needs_fp_ = false, lr_temp_ = false;
+    u8 next_vgrp_ = 0;
     u32 stack_params_ = 0;
     Vec<const Inst*> incoming_;
     Inst* tail_ret_ = nullptr;
@@ -268,8 +269,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static bool fixed_reg_op(Op op) { return op == Op::Call || op == Op::Syscall; }
     RegMask allowed_regs(Ty t, const RegMask* cls) const {
-        if (is_vec_ty(t)) return cls[RegisterFile::Float] & ~(RegMask{0xFF} << (V + 8));
-        return is_fp(t) ? cls[RegisterFile::Float] : cls[RegisterFile::Int];
+        if (is_vec_ty(t)) {
+            RegMask m = (!opt_ && has_any_call_) ? cls[RegisterFile::Float] & ~(RegMask{0xFF} << (V + 8))
+                                                 : cls[RegisterFile::Float];
+            if (needs_fs3_) m &= ~(RegMask{1} << (V + FS3));
+            return m;
+        }
+        return is_fp(t) ? (needs_fs3_ ? cls[RegisterFile::Float] & ~(RegMask{1} << (V + FS3)) : cls[RegisterFile::Float])
+                        : cls[RegisterFile::Int];
     }
     static bool cheap_remat(const Inst* o) {
         if (o->op != Op::Const) return false;
@@ -300,7 +307,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     bool takes_imm(const Inst* u, const Inst* c) const { return !opt_ || imm_use(u, c); }
     void def_hints(Inst* i, LiveInterval& iv, Block* b, usize k) {
-        if ((i->op == Op::Copy || i->op == Op::Trunc || i->op == Op::ZExt) && !folded(i->ops[0]->id)) {
+        if ((i->op == Op::Copy || i->op == Op::Trunc || i->op == Op::ZExt
+             || (i->op == Op::Bitcast && in_v(i->ty) == in_v(i->ops[0]->ty)))
+            && !folded(i->ops[0]->id)) {
             LiveInterval& from = intervals_[i->ops[0]->id];
             iv.add_hint(i->ops[0]->id);
             if (from.fixed_hint < 0 && in_v(i->ty) == in_v(i->ops[0]->ty)) from.fixed_hint = iv.fixed_hint;
@@ -333,6 +342,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (late[1] && late[1] != acc && !folded(late[1]->id)) iv.avoid2 = late[1]->id;
         }
         if (i->op == Op::CallHi) iv.fixed_hint = i8(result_reg(i->ops[0], i));
+        if (i->op == Op::VOp) {
+            ArmForm form = arm_form(i->imm);
+            if ((form == ArmForm::Tied || form == ArmForm::InsertGpr || form == ArmForm::TableTied) && !i->ops.empty() && !folded(i->ops[0]->id))
+                iv.add_hint(i->ops[0]->id);
+        }
     }
     void operand_hints(Inst* i) {
         auto hint = [&](Inst* o, i32 r) {
@@ -344,6 +358,70 @@ class FuncGen : public FuncAlloc<FuncGen> {
             u32 n[3] = {};
             for (Inst* o : i->ops)
                 if (i32 r = next_arg(in_v(o->ty), n); r >= 0) hint(o, in_v(o->ty) ? V + r : r);
+        }
+        if (i->op == Op::VOp) {
+            bool tied = arm_form(i->imm) == ArmForm::TableTied;
+            u32 cnt = u32(i->ops.size()) - 1 - tied;
+            if ((tied || arm_form(i->imm) == ArmForm::Table) && cnt > 1) {
+                Inst* const* t = i->ops.data() + tied;
+                bool ok = true;
+                for (u32 k = 0; k < cnt; ++k) {
+                    Inst* o = t[k];
+                    if (folded(o->id) || !in_v(o->ty) || intervals_[o->id].fixed_hint >= 0) { ok = false; break; }
+                    for (u32 j = 0; j < k; ++j)
+                        if (t[j] == o) { ok = false; break; }
+                    if (!ok) break;
+                }
+                if (ok) {
+                    static constexpr i32 bases[] = {0, 16, 20, 4, 24};
+                    i32 base = bases[next_vgrp_++ % 5];
+                    for (u32 k = 0; k < cnt; ++k) intervals_[t[k]->id].fixed_hint = i8(V + base + i32(k));
+                }
+            }
+            if (i->imm & arm_low_m)
+                if (Inst* m = i->ops[arm_form(i->imm) == ArmForm::Tied ? 2 : 1]; !folded(m->id) && in_v(m->ty))
+                    intervals_[m->id].allowed &= (RegMask{1} << (V + 16)) - 1;
+        }
+        if (i->op == Op::VMem && !is_prefetch(i) && i->imm & vop_arm) {
+            bool store = arm_form(i->imm) == ArmForm::Tied;
+            u32 cnt = arm_count(i->imm);
+            if (store) {
+                bool ok = true;
+                for (u32 k = 0; k < cnt; ++k) {
+                    Inst* o = i->ops[1 + k];
+                    if (folded(o->id) || !in_v(o->ty) || intervals_[o->id].fixed_hint >= 0) { ok = false; break; }
+                }
+                if (ok) {
+                    static constexpr i32 bases[] = {0, 4, 24, 20, 16};
+                    i32 base = bases[next_vgrp_++ % 5];
+                    for (u32 k = 0; k < cnt; ++k) {
+                        Inst* o = i->ops[1 + k];
+                        i8 h = i8(V + base + i32(k));
+                        intervals_[o->id].fixed_hint = h;
+                        if (o->op == Op::VOp && arm_form(o->imm) == ArmForm::Tied && !o->ops.empty()
+                            && !folded(o->ops[0]->id) && in_v(o->ops[0]->ty) && intervals_[o->ops[0]->id].fixed_hint < 0)
+                            intervals_[o->ops[0]->id].fixed_hint = h;
+                    }
+                }
+            } else if (i->ops[0]->op == Op::Alloca && i->block) {
+                const Vec<Inst*>& v = i->block->insts;
+                usize idx = 0;
+                while (idx < v.size() && v[idx] != i) ++idx;
+                Inst* lds[4] = {};
+                u32 found = 0;
+                bool ok = true;
+                for (usize k = idx + 1; k < v.size() && found < cnt; ++k) {
+                    Inst* u = v[k];
+                    if (u->dead || skip_[u->id] != Fold::None) continue;
+                    if (u->op != Op::Load || !in_v(u->ty) || intervals_[u->id].fixed_hint >= 0) { ok = false; break; }
+                    lds[found++] = u;
+                }
+                if (ok && found == cnt) {
+                    static constexpr i32 bases[] = {0, 4, 24, 16, 20};
+                    i32 base = bases[next_vgrp_++ % 5];
+                    for (u32 k = 0; k < cnt; ++k) intervals_[lds[k]->id].fixed_hint = i8(V + base + i32(k));
+                }
+            }
         }
     }
     void arg_hints() {
@@ -391,8 +469,54 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static constexpr bool follow_outer_part = true;
     static constexpr bool frameless_outside = !target_os_macos;
     static constexpr bool freq_weights = true;
-    static bool rematerializable(const Inst* i) {
-        return i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr;
+    static u32 movi_from_half(u64 h0, u64 h1) {
+        if (h0 == 0 && h1 == 0) return vmovi_zero(0);
+        if (h0 != h1) return 0;
+        u64 v = h0;
+        u64 b = v & 0xFF;
+        if (v == b * 0x0101010101010101ULL)
+            return 0x4F00E400u | u32((b >> 5) & 7) << 16 | u32(b & 0x1F) << 5;
+        u64 h = v & 0xFFFF;
+        if (v == h * 0x0001000100010001ULL) {
+            if ((h & 0xFF00u) == 0) return 0x4F008400u | u32((h >> 5) & 7) << 16 | u32(h & 0x1F) << 5;
+            if ((h & 0x00FFu) == 0) {
+                u32 imm = u32(h >> 8);
+                return 0x4F00A400u | ((imm >> 5) & 7) << 16 | (imm & 0x1F) << 5;
+            }
+        }
+        u64 w = v & 0xFFFFFFFFULL;
+        if (v == (w | (w << 32))) {
+            for (u32 sh = 0; sh < 4; ++sh) {
+                u32 mask = 0xFFu << (sh * 8);
+                if ((w & ~u64(mask)) == 0) {
+                    u32 imm = u32((w >> (sh * 8)) & 0xFF);
+                    return (0x4F000400u | (sh << 13)) | ((imm >> 5) & 7) << 16 | (imm & 0x1F) << 5;
+                }
+            }
+        }
+        return 0;
+    }
+    u32 movi_vconst_insn(const Inst* i) const {
+        if (i->op == Op::VConst && ty_size(i->ty) == 16) {
+            u64 half[2];
+            std::memcpy(half, vconst_bytes(mod_, f_, i), 16);
+            return movi_from_half(half[0], half[1]);
+        }
+        if (i->op == Op::VOp && arm_form(i->imm) == ArmForm::FromGpr && i->ops.size() == 1 && i->ops[0]->is_const()) {
+            u32 insn = u32(i->imm);
+            u64 v = u64(i->ops[0]->imm), h = 0;
+            if (insn == 0x4E010C00u || insn == 0x0E010C00u) h = (v & 0xFF) * 0x0101010101010101ULL;
+            else if (insn == 0x4E020C00u || insn == 0x0E020C00u) h = (v & 0xFFFF) * 0x0001000100010001ULL;
+            else if (insn == 0x4E040C00u || insn == 0x0E040C00u) h = (v & 0xFFFFFFFFULL) | ((v & 0xFFFFFFFFULL) << 32);
+            else if (insn == 0x4E080C00u) h = v;
+            else return 0;
+            return movi_from_half(h, h);
+        }
+        return 0;
+    }
+    bool rematerializable(const Inst* i) const {
+        return i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr
+            || movi_vconst_insn(i) != 0;
     }
     enum RematKind : u8 { RematValue = 1, RematChild = 2 };
     Vec<u8> woven_;
@@ -450,7 +574,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (!b->loop_depth || any_of(b->insts, [&](const Inst* i) { return t_calls(i); })) continue;
             for (usize k = 0; k < b->insts.size(); ++k) {
                 Inst* i = b->insts[k];
-                if (i->dead || i->op != Op::VMem) continue;
+                if (i->dead || i->op != Op::VMem || i->imm & vop_arm) continue;
                 usize n = usize(i->imm >> 8 & 7);
                 Vec<const Inst*> row;
                 if (i->ops.size() > 2) {
@@ -1061,7 +1185,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         };
         for (Block* b : body)
             for (Inst* u : b->insts) {
-                if (u->dead || (u->op != Op::Load && u->op != Op::Store && u->op != Op::VMem) || is_prefetch(u) || !inside(u->ops[0]) || u->ops[0]->op == Op::Phi) continue;
+                if (u->dead || (u->op != Op::Load && u->op != Op::Store && (u->op != Op::VMem || u->imm & vop_arm)) || is_prefetch(u) || !inside(u->ops[0]) || u->ops[0]->op == Op::Phi) continue;
                 Linear a = linear(linear, u->ops[0], 0);
                 if (!a.ok || !a.iv || (u->op == Op::Store && u->ops[1] == u->ops[0])) continue;
                 Line* l = nullptr;
@@ -1656,7 +1780,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     void place_constants() {
         auto wanted = [](const Inst* c) {
-            return c->op == Op::Const || c->op == Op::FConst || c->op == Op::GlobalAddr || c->op == Op::StrAddr;
+            return c->op == Op::Const || c->op == Op::FConst || c->op == Op::VConst
+                || c->op == Op::GlobalAddr || c->op == Op::StrAddr
+                || (c->op == Op::VOp && arm_form(c->imm) == ArmForm::FromGpr
+                    && c->ops.size() == 1 && c->ops[0]->is_const());
         };
         if (f_.blocks.size() < 2) return;
         refresh_uses();
@@ -1709,8 +1836,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     else top = top->idom;
                 }
             while (top->idom && top->loop_depth > 0) top = top->idom;
+            bool in_loop = false;
             for (const auto& s : sites) {
                 Block* b = home(s);
+                if (b->loop_depth > 0) in_loop = true;
                 node[b->id].direct = true;
                 if (s.first->op != Op::Phi) node[b->id].first = std::min(node[b->id].first, at[s.first->id]);
                 for (; !node[b->id].on; b = b->idom) {
@@ -1718,6 +1847,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     if (b == top) break;
                 }
             }
+            if (in_loop && (c->op == Op::GlobalAddr || ((c->op == Op::VConst || c->op == Op::VOp) && !movi_vconst_insn(c))))
+                node[top->id].direct = true;
             stable_sort(path, [&](const Block* x, const Block* y) {
                 return node[x->id].depth > node[y->id].depth;
             });
@@ -1734,6 +1865,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (n.rep || !n.direct) continue;
                 Inst* d = f_.new_inst(c->op, c->ty);
                 d->imm = c->imm, d->mem = c->mem;
+                if (!c->ops.empty()) d->ops = c->ops;
                 n.rep = d;
                 usize p = std::min(b->insts.size() - 1, usize(n.first));
                 while (p > 0 && b->insts[p - 1]->op == b->insts[p]->op
@@ -1779,6 +1911,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool imm_use(const Inst* u, const Inst* c) const {
         i64 v = c->imm;
         switch (u->op) {
+            case Op::VOp: return movi_vconst_insn(u) != 0;
             case Op::Phi:
             case Op::Call:
             case Op::Ret: return true;
@@ -1861,6 +1994,123 @@ class FuncGen : public FuncAlloc<FuncGen> {
         ccmp_.assign(n, false);
         post_.assign(n, false);
         chain_.assign(n, false);
+        auto is_ext8 = [](Inst* o) -> Inst* {
+            while (o->op == Op::Bitcast || o->op == Op::Copy) o = o->ops[0];
+            if (o->op == Op::VOp && arm_form(o->imm) == ArmForm::Binary
+                && u32(o->imm) == 0x6E004000u && o->ops[0] == o->ops[1])
+                return o->ops[0];
+            return nullptr;
+        };
+        Inst* rot8_mask = nullptr;
+        for (Block* b : f_.blocks)
+            for (Inst* i : b->insts) {
+                if (i->dead) continue;
+                if (i->op == Op::Store && (i->mem == Ty::F64 || i->mem == Ty::F32)
+                    && i->ops[1]->op == Op::Bitcast && i->ops[1]->ty == i->mem
+                    && is_vec_ty(i->ops[1]->ops[0]->ty)) {
+                    set_operand(i, 1, i->ops[1]->ops[0]);
+                    continue;
+                }
+                if (i->op != Op::VOp) continue;
+                ArmForm mode = arm_form(i->imm);
+                u32 insn = arm_insn(i->imm);
+                if (mode == ArmForm::Tied && insn == 0x2EA08000u && i->ops.size() == 3) {
+                    if (Inst* a = is_ext8(i->ops[1]), *c = is_ext8(i->ops[2]); a && c) {
+                        set_operand(i, 1, a);
+                        set_operand(i, 2, c);
+                        set_imm(i, arm_imm(ArmForm::Tied, 0x6EA08000));
+                    }
+                } else if (mode == ArmForm::Tied && insn == 0x6E180400u && i->ops.size() >= 2) {
+                    Inst* a = is_ext8(i->ops[0]), *c = is_ext8(i->ops[1]);
+                    if (a && c) {
+                        truncate_operands(i, 2);
+                        set_operand(i, 0, a);
+                        set_operand(i, 1, c);
+                        set_imm(i, arm_imm(ArmForm::Binary, 0x4EC07800)); // zip2.2d
+                    } else if (!a && !c) {
+                        truncate_operands(i, 2);
+                        Inst* hi = i->ops[1];
+                        if (hi->op == Op::Bitcast && hi->ops[0]->op == Op::Bitcast) hi = hi->ops[0];
+                        if (hi->op == Op::Bitcast && hi->ops[0]->ty == Ty::I64) {
+                            set_operand(i, 1, hi->ops[0]);
+                            set_imm(i, arm_imm(ArmForm::InsertGpr, 0x4E181C00)); // ins.d vd[1], xn
+                        } else {
+                            set_imm(i, arm_imm(ArmForm::Binary, 0x4EC03800)); // zip1.2d
+                        }
+                    }
+                } else if (mode == ArmForm::Tied && insn == 0x6F384400u && i->ops.size() >= 2) {
+                    Inst* shl = i->ops[0];
+                    if (shl->op == Op::VOp && arm_form(shl->imm) == ArmForm::Unary
+                        && u32(shl->imm) == 0x4F385400u && shl->ops[0] == i->ops[1]) {
+                        if (!rot8_mask) {
+                            static constexpr u8 tbl[16] = {1,2,3,0, 5,6,7,4, 9,10,11,8, 13,14,15,12};
+                            i32 idx = pool_constant(mod_, f_, tbl, 16);
+                            usize pos = 0;
+                            while (pos < f_.blocks[0]->insts.size()
+                                   && (f_.blocks[0]->insts[pos]->op == Op::Arg || f_.blocks[0]->insts[pos]->op == Op::Alloca))
+                                ++pos;
+                            rot8_mask = IRBuilder(f_).at(f_.blocks[0], pos).make(Op::VConst, Ty::V128, {});
+                            rot8_mask->imm = idx;
+                            n = usize(f_.next_id);
+                            skip_.assign(n, Fold::None);
+                            ccmp_.assign(n, false);
+                            post_.assign(n, false);
+                            chain_.assign(n, false);
+                            alloca_off_.assign(n, 0);
+                        }
+                        truncate_operands(i, 2);
+                        set_operand(i, 0, shl->ops[0]);
+                        set_operand(i, 1, rot8_mask);
+                        set_imm(i, arm_imm(ArmForm::Binary, 0x4E000000)); // tbl.16b
+                    }
+                } else if (target_os_macos && mode == ArmForm::Binary && insn == 0x6E201C00u && i->ops.size() == 2) {
+                    // Fold eor(eor(a, b), c) -> eor3.16b (FEAT_SHA3, always present on Apple Silicon).
+                    Inst* l = i->ops[0], *r = i->ops[1];
+                    auto is_eor = [](Inst* x) {
+                        return x->op == Op::VOp && arm_form(x->imm) == ArmForm::Binary
+                            && u32(x->imm) == 0x6E201C00u && x->ops.size() == 2;
+                    };
+                    if (is_eor(l)) {
+                        set_operands(i, {l->ops[0], l->ops[1], r});
+                        set_imm(i, arm_imm(ArmForm::Ternary, 0xCE000000));
+                    } else if (is_eor(r)) {
+                        set_operands(i, {r->ops[0], r->ops[1], l});
+                        set_imm(i, arm_imm(ArmForm::Ternary, 0xCE000000));
+                    }
+                } else if (mode == ArmForm::Binary && insn == 0x4EA01C00u && i->ops.size() == 2) {
+                    // (a > mask) | (b > mask) == ((a | b) > mask) when mask is splat(2^k - 1).
+                    Inst* l = i->ops[0], *r = i->ops[1];
+                    auto is_cmhi_p2m1 = [](Inst* x) -> Inst* {
+                        if (x->op != Op::VOp || arm_form(x->imm) != ArmForm::Binary
+                            || u32(x->imm) != 0x6E203400u || x->ops.size() != 2)
+                            return nullptr;
+                        Inst* k = x->ops[1];
+                        if (k->op == Op::VOp && arm_form(k->imm) == ArmForm::FromGpr
+                            && u32(k->imm) == 0x4E010C00u && !k->ops.empty() && k->ops[0]->is_const()) {
+                            u8 m = u8(k->ops[0]->imm);
+                            if (m && ((m & (m + 1)) == 0)) return k;
+                        }
+                        return nullptr;
+                    };
+                    if (Inst* kl = is_cmhi_p2m1(l), *kr = is_cmhi_p2m1(r); kl && kl == kr) {
+                        usize pos = 0;
+                        while (pos < b->insts.size() && b->insts[pos] != i) ++pos;
+                        if (pos < b->insts.size()) {
+                            Inst* orr = IRBuilder(f_).at(b, pos).make(Op::VOp, Ty::V128, {l->ops[0], r->ops[0]});
+                            orr->imm = arm_imm(ArmForm::Binary, 0x4EA01C00);
+                            set_operand(i, 0, orr);
+                            set_operand(i, 1, kl);
+                            set_imm(i, arm_imm(ArmForm::Binary, 0x6E203400));
+                            n = usize(f_.next_id);
+                            skip_.assign(n, Fold::None);
+                            ccmp_.assign(n, false);
+                            post_.assign(n, false);
+                            chain_.assign(n, false);
+                            alloca_off_.assign(n, 0);
+                        }
+                    }
+                }
+            }
         insert_of_.assign(n, 0);
         inserts_.assign(1, {});
         uses_.build(f_);
@@ -1881,10 +2131,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
             for (const Inst* u : uses_[i->id])
                 if (u->block != i->block) f_.cross_valid = false;
         };
+        has_any_call_ = false;
+        needs_fs3_ = false;
         bool floats = false;
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (i->dead) continue;
+                if (calls(i)) has_any_call_ = true;
+                if (i->op == Op::VOp) {
+                    ArmForm m = arm_form(i->imm);
+                    if ((m == ArmForm::Table && i->ops.size() == 5) || (m == ArmForm::TableTied && i->ops.size() == 6)) needs_fs3_ = true;
+                }
+                if (i->op == Op::VMem && !is_prefetch(i) && arm_count(i->imm) == 4) needs_fs3_ = true;
                 if (is_vec_ty(i->ty)) slot_ = 16;
                 floats |= is_fp(i->ty);
                 auto users = uses_[i->id];
@@ -2492,7 +2750,20 @@ class FuncGen : public FuncAlloc<FuncGen> {
         a_.ins(movz(1, scratch, 0));
         return scratch;
     }
+    // A vector without a location is a constant, or was never set on this path.
+    void made_vector(const Inst* v, u32 r) {
+        if (v->op == Op::Const && v->imm != 0) { // a number in the lower half
+            a_.mov_imm(1, S1, u64(v->imm));
+            return a_.ins(fmov_from_gpr(1, r, S1));
+        }
+        u32 insn = movi_vconst_insn(v);
+        a_.ins(insn ? insn | r : vmovi_zero(r));
+    }
     u32 F(const Inst* v, u32 scratch) {
+        if (skip_[v->id] == Fold::Remat && is_vec_ty(v->ty)) {
+            made_vector(v, scratch);
+            return scratch;
+        }
         if (skip_[v->id] == Fold::Low) v = v->ops[0];
         i32 l = loc_of(v);
         if (l >= V) return u32(l - V);
@@ -2555,6 +2826,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void move(i32 dst, i32 src, const Inst* val) {
         if (dst == src || dst == no_loc) return;
         if (is_vec_ty(val->ty)) {
+            if (src == no_loc) {
+                u32 r = dst >= V ? u32(dst - V) : FS2;
+                made_vector(val, r);
+                if (dst < V) mem_access(4, 0, true, r, SP, slot_off(dst));
+                return;
+            }
             if (dst >= V && src >= V) return a_.ins(vmov(u32(dst - V), u32(src - V)));
             u32 r = u32(dst >= V ? dst - V : src >= V ? src - V : FS2);
             if (src == no_loc) a_.ins(vmovi_zero(r));
@@ -3587,16 +3864,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
         auto width = [&](const Inst* a, const Inst* v) -> i64 {
             Ty mem = a->mem == Ty::None ? v->ty : a->mem;
             if (mem != v->ty || (load && !live(a))) return 0;
-            return mem == Ty::I64 || mem == Ty::F64 ? 8 : mem == Ty::I32 || mem == Ty::F32 ? 4 : 0;
+            return (mem == Ty::V128 || mem == Ty::V2F64) ? 16
+                 : (mem == Ty::I64 || mem == Ty::F64) ? 8
+                 : (mem == Ty::I32 || mem == Ty::F32) ? 4 : 0;
         };
         i64 w = width(i, vi);
-        if (!w || width(j, vj) != w || is_fp(vi->ty) != is_fp(vj->ty)) return false;
+        if (!w || width(j, vj) != w || in_v(vi->ty) != in_v(vj->ty)) return false;
         auto [bi, oi] = base_off(i->ops[0]);
         auto [bj, oj] = base_off(j->ops[0]);
         if (!bi || bi != bj || (oj != oi + w && oj != oi - w) || bj == i) return false;
         i32 ri = load ? loc_[i->id] : loc_of(vi), rj = load ? loc_[j->id] : loc_of(vj);
         bool zi = !load && vi->is_const(0), zj = !load && vj->is_const(0);
-        if ((!zi && ri < 0) || (!zj && rj < 0) || (load && ri == rj)) return false;
+        if ((!zi && ri < 0) || (!zj && rj < 0) || (load && ri == rj) || (w == 16 && (zi || zj))) return false;
         bool down = oj < oi;
         u32 base;
         i64 off = down ? oj : oi;
@@ -3605,13 +3884,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
         else return false;
         if (off % w || off < -64 * w || off > 62 * w || (load && (ri == i32(base) || rj == i32(base))))
             return false;
-        bool fp = is_fp(vi->ty);
+        bool fp = in_v(vi->ty);
         auto reg = [&](i32 r, bool zero) { return zero ? ZR : u32(r >= V ? r - V : r); };
         u32 first = reg(ri, zi), second = reg(rj, zj);
         if (down) swap(first, second);
         if (!off && base != SP) note_pair(base, a_.pos()), stepped_[base].last = j;
-        a_.ins(w == 8 ? ldstp(load, fp, 2, first, second, base, i32(off))
-                      : ldstp_w(load, fp, first, second, base, i32(off)));
+        a_.ins(w == 16 ? ldstp_q(load, 2, first, second, base, i32(off))
+             : w == 8  ? ldstp(load, fp, 2, first, second, base, i32(off))
+                       : ldstp_w(load, fp, first, second, base, i32(off)));
         paired_ = j;
         return true;
     }
@@ -3644,7 +3924,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void store(Inst* i) {
         Inst* v = i->ops[1];
         Ty mem = i->mem == Ty::None ? v->ty : i->mem;
-        if (is_vec_ty(v->ty)) {
+        if (is_vec_ty(mem)) {
             u32 r = F(v, FS0);
             return access(4, 0, true, r, address(i));
         }
@@ -3654,9 +3934,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
             access(log2_size(mem), 0, false, bits ? S0 : ZR, address(i));
             return;
         }
-        if (is_fp(mem) && is_fp(v->ty)) {
+        if (is_fp(mem) && in_v(v->ty)) {
             u32 r = F(v, FS0);
-            if (v->ty != mem) {
+            if (!is_vec_ty(v->ty) && v->ty != mem) {
                 a_.ins(mem == Ty::F32 ? fcvt_s_d(FS0, r) : fcvt_d_s(FS0, r));
                 r = FS0;
             }
@@ -4052,7 +4332,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (calls(i)) lse_held_ = false;
         if (i == paired_ || post_[i->id]) return;
         if (!woven_.empty() && woven_[i->id] == 1) return;
-        if (i->op == Op::VMem && i->ops.size() > 1) return vector_fields(i);
+        // The ones from <arm_neon.h> are whole instructions already.
+        if (i->op == Op::VMem && i->ops.size() > 1 && !(i->imm & vop_arm)) return vector_fields(i);
         if (steps_pair(i)) return;
         if (is_vec_ty(i->ty) && i->op != Op::Load && i->op != Op::Phi && i->op != Op::Arg && i->op != Op::Call && i->op != Op::CallHi) {
             if (live(i)) vector(i);
@@ -4122,18 +4403,205 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 }
                 return epilogue();
             case Op::Unreachable: a_.ins(brk0()); return;
+            case Op::VToInt: {
+                if (!live(i)) return;
+                if (!(i->imm & vop_arm)) return vec_to_int(i);
+                u32 d = D(i, S0);
+                a_.ins(arm_insn(i->imm) | F(i->ops[0], FS0) << 5 | d);
+                return done(i, d);
+            }
             case Op::VMem:
                 if (is_prefetch(i)) {
                     static constexpr u32 level[] = {1, 4, 2, 0};
                     return a_.ins(prfm((i->imm & 4) << 2 | level[i->imm & 3], Rn(i->ops[0], S0)));
                 }
-                break;
+                return arm_form(i->imm) == ArmForm::Tied ? store_structure(i) : load_structure(i);
             default:
                 if (live(i)) unary(i);
                 return;
         }
         fatal("internal: a64: cannot generate code for '{}' (in {})", op_name(i->op), codegen_fn);
     }
+    // Swaps two vector registers without a third.
+    void vswap(u32 a, u32 b) {
+        static constexpr u32 eor = 0x6E201C00u;
+        a_.ins(eor | b << 16 | a << 5 | a), a_.ins(eor | b << 16 | a << 5 | b), a_.ins(eor | b << 16 | a << 5 | a);
+    }
+    void arm_op(Inst* i, u32 d) {
+        ArmForm form = arm_form(i->imm);
+        u32 insn = arm_insn(i->imm);
+        Inst* x = i->ops[0];
+        // The instruction with the second source m. A by-element one may have only four bits for m: then a low
+        // register lends its place.
+        auto with_m = [&](u32 op, u32 m, u32 a, u32 b) {
+            if (!(i->imm & arm_low_m) || m < 16) return a_.ins(op | m << 16);
+            u32 low = 0;
+            while (low == a || low == b) ++low;
+            if (m != FS2) a_.ins(vmov(FS2, m));
+            vswap(low, FS2);
+            a_.ins(op | low << 16);
+            a_.ins(vmov(low, FS2));
+        };
+        switch (form) {
+            case ArmForm::Unary: a_.ins(insn | F(x, FS0) << 5 | d); break;
+            case ArmForm::Binary: {
+                u32 a = F(x, FS0), b = F(i->ops[1], FS1);
+                with_m(insn | a << 5 | d, b, a, d);
+                break;
+            }
+            case ArmForm::Tied: {
+                bool two = i->ops.size() == 2;
+                u32 c = F(x, FS0), a = F(i->ops[1], FS1), b = two ? 0 : F(i->ops[2], FS2);
+                if (insn == 0x6E601C00u && d < FS3) {
+                    if (d == b && d != a && d != c) {
+                        a_.ins(0x6EA01C00u | c << 16 | a << 5 | d);  // bit.16b d, a, c
+                        break;
+                    }
+                    if (d == a && d != b && d != c) {
+                        a_.ins(0x6EE01C00u | c << 16 | b << 5 | d);  // bif.16b d, b, c
+                        break;
+                    }
+                }
+                bool in_place = d == c || (d != a && (two || d != b) && d != FS1 && d != FS2 && d != FS0);
+                u32 dst = in_place ? d : FS0;
+                if (c != dst) a_.ins(vmov(dst, c));
+                if (two) a_.ins(insn | a << 5 | dst);
+                else with_m(insn | a << 5 | dst, b, a, dst);
+                if (d != dst) a_.ins(vmov(d, dst));
+                break;
+            }
+            case ArmForm::FromGpr:
+                if (u32 mi = movi_vconst_insn(i)) a_.ins(mi | d);
+                else a_.ins(insn | R(x, S0) << 5 | d);
+                break;
+            case ArmForm::InsertGpr: {
+                u32 a = F(x, FS0);
+                if (a != d) a_.ins(vmov(d, a));
+                a_.ins(insn | R(i->ops[1], S0) << 5 | d);
+                break;
+            }
+            case ArmForm::Ternary:
+                a_.ins(insn | F(i->ops[1], FS1) << 16 | F(i->ops[2], FS2) << 10 | F(x, FS0) << 5 | d);
+                break;
+            case ArmForm::Table:
+            case ArmForm::TableTied: arm_table(i, d); break;
+            default: fatal("internal: a64: vector operation {} in {}", i32(form), codegen_fn);
+        }
+        done(i, d);
+    }
+    // tbl and tbx: the table is one to four consecutive registers.
+    void arm_table(Inst* i, u32 d) {
+        bool tied = arm_form(i->imm) == ArmForm::TableTied;
+        u32 insn = arm_insn(i->imm), cnt = u32(i->ops.size()) - 1 - tied;
+        Inst *index = i->ops[tied + cnt], *base = tied ? i->ops[0] : nullptr;
+        auto reg = [&](const Inst* v) { return skip_[v->id] == Fold::Remat ? no_loc : loc_of(v); };
+        i32 first = reg(i->ops[tied]);
+        bool direct = first >= V && first + i32(cnt) <= V + i32(FS3);
+        for (u32 k = 1; k < cnt; ++k) direct &= reg(i->ops[tied + k]) == first + i32(k);
+        if (direct) {
+            u32 t = u32(first - V), x = F(index, FS0), c = tied ? F(base, FS1) : 0;
+            bool in_place = !tied || d == c || (d != x && (d < t || d >= t + cnt) && d != FS0 && d != FS1);
+            u32 dst = in_place ? d : FS2;
+            if (tied && c != dst) a_.ins(vmov(dst, c));
+            a_.ins(insn | x << 16 | t << 5 | dst);
+            if (d != dst) a_.ins(vmov(d, dst));
+            return;
+        }
+        // The scratch registers take the table. What is not in a register then borrows one from the stack.
+        u32 t = cnt == 4 ? FS3 : FS0;
+        for (u32 k = 0; k < cnt; ++k)
+            if (u32 r = F(i->ops[tied + k], t + k); r != t + k) a_.ins(vmov(t + k, r));
+        i32 xl = reg(index), cl = tied ? reg(base) : no_loc;
+        u32 busy = 0, lent[2] = {}, n = 0;
+        for (i32 l : {xl, cl, i32(V + d)})
+            if (l >= V) busy |= 1u << (l - V);
+        auto borrow = [&] {
+            u32 r = 0;
+            while (busy >> r & 1) ++r;
+            busy |= 1u << r;
+            lent[n++] = r;
+            return r;
+        };
+        bool x_lent = xl < V, d_lent = d >= FS3 || (tied && xl == i32(V + d) && cl != xl);
+        u32 x = x_lent ? borrow() : u32(xl - V), dst = d_lent && (tied || d >= FS3) ? borrow() : d;
+        for (u32 k = 0; k < n; ++k) a_.ins(0x3C9F0C00u | SP << 5 | lent[k]);  // str q, [sp, #-16]!
+        auto fetch = [&](const Inst* v, u32 r) {
+            i32 l = reg(v);
+            if (l >= V) {
+                if (u32(l - V) != r) a_.ins(vmov(r, u32(l - V)));
+            } else if (is_slot(l)) {
+                mem_access(is_vec_ty(v->ty) ? 4 : 3, 1, true, r, SP, slot_off(l) + i64(n) * 16);
+            } else {
+                F(v, r);
+            }
+        };
+        if (x_lent) fetch(index, x);
+        if (tied) fetch(base, dst);
+        a_.ins(insn | x << 16 | t << 5 | dst);
+        if (dst != d) a_.ins(vmov(d, dst));
+        for (u32 k = n; k-- > 0;) a_.ins(0x3CC10400u | SP << 5 | lent[k]);  // ldr q, [sp], #16
+    }
+    void store_structure(Inst* i) {
+        u32 insn = arm_insn(i->imm), cnt = arm_count(i->imm), p = Rn(i->ops[0], S0);
+        u32 base = cnt == 4 ? FS3 : FS0, r[4];
+        bool consecutive = true;
+        for (u32 k = 0; k < cnt; ++k) r[k] = F(i->ops[k + 1], base + k), consecutive &= r[k] == r[0] + k;
+        if (!consecutive)
+            for (u32 k = 0; k < cnt; ++k)
+                if (r[k] != base + k) a_.ins(vmov(base + k, r[k]));
+        Inst *a = i->ops[0], *next = optimized_ && i->block ? next_emitted(i) : nullptr;
+        if (i32 l = loc_[a->id]; next && l >= 0 && l < V && !intervals_[a->id].saved && next->op == Op::Add
+            && next->ops[0] == a && next->ops[1]->is_const(i64(cnt) * arm_reg_bytes(i->imm)) && next->ty == Ty::I64
+            && skip_[next->id] == Fold::None && loc_[next->id] == l) {
+            insn |= 0x009F0000u;  // write the address after it back
+            post_[next->id] = true;
+        }
+        a_.ins(insn | p << 5 | (consecutive ? r[0] : base));
+    }
+    void load_structure(Inst* i) {
+        u32 insn = arm_insn(i->imm), cnt = arm_count(i->imm), bytes = arm_reg_bytes(i->imm);
+        u32 p = Rn(i->ops[1], S1), base = cnt == 4 ? FS3 : FS0;
+        Inst* out = i->ops[0];
+        if (Inst* to[4] = {}; structure_loads(i, to)) {
+            u32 r = u32(loc_[to[0]->id] - V);
+            bool consecutive = r + cnt <= FS3;
+            for (u32 k = 1; k < cnt; ++k) consecutive &= u32(loc_[to[k]->id] - V) == r + k;
+            a_.ins(insn | p << 5 | (consecutive ? r : base));
+            for (u32 k = 0; k < cnt; ++k) {
+                post_[to[k]->id] = true;
+                if (!consecutive) a_.ins(vmov(u32(loc_[to[k]->id] - V), base + k));
+            }
+            return;
+        }
+        a_.ins(insn | p << 5 | base);
+        u32 d = Rn(out, S0);
+        for (u32 k = 0; k < cnt; ++k) mem_access(bytes == 16 ? 4 : 3, 0, true, base + k, d, i64(k) * bytes);
+    }
+    // Whether a structure goes to a local that only the next instructions read, each register once.
+    bool structure_loads(Inst* i, Inst** to) {
+        Inst* out = i->ops[0];
+        u32 cnt = arm_count(i->imm), found = 0;
+        i64 bytes = arm_reg_bytes(i->imm);
+        if (out->op != Op::Alloca || !i->block) return false;
+        const Vec<Inst*>& v = i->block->insts;
+        for (usize k = at_ + 1; k < v.size() && found < cnt; ++k) {
+            Inst* u = v[k];
+            if (u->dead || skip_[u->id] != Fold::None) continue;
+            if (u->op != Op::Load || !in_v(u->ty) || !live(u) || loc_[u->id] < V || loc_[u->id] >= V + i32(FS3)
+                || ty_size(u->mem == Ty::None ? u->ty : u->mem) != u32(bytes) || ty_size(u->ty) != u32(bytes))
+                return false;
+            if (auto [b, off] = base_off(u->ops[0]); b != out || off != i64(found) * bytes) return false;
+            for (u32 q = 0; q < found; ++q)
+                if (loc_[to[q]->id] == loc_[u->id]) return false;
+            to[found++] = u;
+        }
+        if (found != cnt) return false;
+        auto ours = [&](const Inst* u) { return u == i || std::find(to, to + cnt, u) != to + cnt; };
+        return std::ranges::all_of(uses_[out->id], [&](const Inst* u) {
+            return ours(u) || (u->op == Op::Add && u->ops[0] == out && std::ranges::all_of(uses_[u->id], ours));
+        });
+    }
+
     static u32 splat_movi(const Inst* i, u32 rd) {
         const Inst* c = i->ops[0];
         if (c->op != Op::Const) return 0;
@@ -4546,9 +5014,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
         bool f32 = i->ty == Ty::V128 && i->mem == Ty::F32, lanes = f32 || i->ty == Ty::V2F64;
         u32 d = D(i, FS0), dbl = !f32;
         Inst* x = i->ops.empty() ? nullptr : i->ops[0];
+        if (i->op == Op::VOp && i->imm & vop_arm) return arm_op(i, d);
         if (i->is_const(0)) {
             if (skip_[i->id] != Fold::None) return;
             a_.ins(vmovi_zero(d));
+        } else if (i->op == Op::Const) {
+            a_.mov_imm(1, S0, u64(i->imm));
+            a_.ins(fmov_from_gpr(1, d, S0));
         } else if (i->op == Op::Splat) {
             vec_splat(i, d);
         } else if (i->op == Op::VConst && ty_size(i->ty) == 16) {
@@ -4683,7 +5155,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 }
                 return done(i, d);
             }
-            case Op::VToInt: return vec_to_int(i);
             case Op::VLane: {
                 u32 d = D(i, FS0), r = F(x, FS0);
                 if (i->imm) a_.ins(vdup_lane(3, d, r, 1));
@@ -4830,7 +5301,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Copy:
                 if (is_fp(i->ty)) {
                     u32 d = D(i, FS0);
-                    if (!is_fp(x->ty)) a_.ins(fmov_from_gpr(1, d, R(x, S0)));
+                    if (!in_v(x->ty)) a_.ins(fmov_from_gpr(1, d, R(x, S0)));
                     else if (u32 r = F(x, FS0); d != r) a_.ins(fp_unary(FpUnary::Mov, 1, d, r));
                     return done(i, d);
                 } else {

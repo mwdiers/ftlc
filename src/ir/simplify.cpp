@@ -359,6 +359,7 @@ u64 known_umax(const Inst* v, int depth) {
             return m ? u64(64 - __builtin_clzll(m)) : 0;
         }
         case Op::VToInt: {
+            if (v->imm & vop_arm) return all;
             bool wide = v->ops[0]->ty == Ty::V256;
             switch (static_cast<VToIntKind>(v->imm & ~vtest_lane_mask)) {
                 case VToIntKind::MoveMaskB: return wide ? 0xFFFFFFFFu : 0xFFFFu;
@@ -1879,7 +1880,9 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                         continue;
                     }
                     if (i->op == Op::Bitcast) {
+                        const bool vector_of_f32 = i->ty == Ty::V128 && i->ops[0]->ty == Ty::F32;
                         become_const(i, i->ty == Ty::I32 ? i32(std::bit_cast<u32>(f32_value(x)))
+                                        : vector_of_f32  ? i64(std::bit_cast<u32>(f32_value(x)))
                                                          : std::bit_cast<i64>(x));
                         changed = true;
                         continue;

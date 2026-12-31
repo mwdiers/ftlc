@@ -1550,8 +1550,8 @@ usize name_open(StringView src, usize from, usize last) {
     return p == e ? StringView::npos : usize(p - b);
 }
 bool includes_intrinsics(StringView src, const Vec<usize>& offsets) {
-    if constexpr (!Ftl::target_has_x86_vector_ops) return false;
-    static const char* const headers[] = {"immintrin.h", "x86intrin.h", "emmintrin.h", "xmmintrin.h", "pmmintrin.h",
+    if constexpr (!Ftl::target_has_x86_vector_ops && Ftl::arch_info.arch != Ftl::Arch::A64) return false;
+    static const char* const headers[] = {"arm_neon.h", "immintrin.h", "x86intrin.h", "emmintrin.h", "xmmintrin.h", "pmmintrin.h",
         "tmmintrin.h", "smmintrin.h", "nmmintrin.h", "wmmintrin.h", "cpuid.h", "x86gprintrin.h", "mmintrin.h"};
     usize a = 0;
     for (usize i : offsets) {
@@ -1559,7 +1559,7 @@ bool includes_intrinsics(StringView src, const Vec<usize>& offsets) {
         if (a == StringView::npos || src[a] == '\n') continue;
         StringView h = src.substr(a + 1, 32);
         h = h.substr(0, h.find(src[a] == '<' ? '>' : '"'));
-        if (!h.ends_with("intrin.h") && h != "cpuid.h") continue;
+        if (!h.ends_with("intrin.h") && h != "cpuid.h" && h != "arm_neon.h") continue;
         for (const char* x : headers)
             if (h == x) return true;
     }

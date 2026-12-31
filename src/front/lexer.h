@@ -51,6 +51,7 @@ enum class Tok : u8 {
     X(__ftl_vector_size, S) X(function, SE) X(get, 0) X(hooks, 0) X(__imag__, 0) X(_Imaginary, S)   \
     X(__int128, SE) X(__int128_t, SE) X(int16_t, F) X(int32_t, F) X(int64_t, F)        \
     X(int8_t, F) X(ios, E) X(ios_base, E)       \
+    X(float32_t, 0) X(float64_t, 0) X(__ftl_arm_neon_h, 0)           \
     X(move_only_function, SE) X(mutable, S) X(new, E) X(_Noreturn, S) X(npos, 0) X(numbers, E)        \
     X(operator, E) X(override, 0) X(partial_ordering, S) X(private, 0) X(protected, 0) X(ptrdiff_t, F)             \
     X(public, 0) X(ranges, E) X(__real__, 0) X(reinterpret_cast, 0) X(requires, E) X(__restrict, S)    \
@@ -209,6 +210,7 @@ struct LexResult {
     UnorderedMap<u64, String> asm_regs;
     UnorderedMap<u64, u32> asm_labels;
     Vec<String> includes;
+    Vec<u8> neon_units; // C++ files that include <arm_neon.h>
     using LineMark = Ftl::LineMark;
     Vec<LineMark> line_marks;
     Vec<SrcLoc> macro_at;

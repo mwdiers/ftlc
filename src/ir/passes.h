@@ -241,6 +241,7 @@ struct Sroa {
 bool sroa(Function& f, Sroa how = {});
 bool widen_local_fields(Function& f);
 bool vector_lane_accesses(const Module& m, Function& f);
+bool vector_word_loads(Function& f);
 bool vector_from_lane_loads(Function& f);
 bool fold_constant_branches(Function& f);
 void pass_in_registers(Module& m);

@@ -730,11 +730,15 @@ void MemoryWrites::add_one(const AliasInfo& ai, const Inst* i) {
             }
             return;
         }
+        case Op::Syscall: unknown = calls = true; return;
         case Op::VMem:
             if (i->ops.size() == 1 || i->ty != Ty::None) return;
-            unknown = calls = true;
-            return;
-        case Op::Syscall: unknown = calls = true; return;
+            if (arch_info.arch != Arch::A64
+                || ((arm_form(i->imm) != ArmForm::Unary && arm_form(i->imm) != ArmForm::Tied) || i->ops.empty())) {
+                unknown = calls = true;
+                return;
+            }
+            [[fallthrough]];
         case Op::Store:
         case Op::MemCopy: {
             u32 tb = tbaa_bit(i->op == Op::Store ? i->tbaa : u8{TbaaAny});

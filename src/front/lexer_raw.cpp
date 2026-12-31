@@ -1202,6 +1202,7 @@ struct RawLexer {
             define_line(at, "_setjmp setjmp");
             define_line(at, "_longjmp longjmp");
         }
+        if (h == "arm_neon.h" && !c) define_line(at, "__ftl_arm_neon_h");
         if (h == "stdbool.h" && c && c_before_c23) {
             define_line(at, "bool _Bool");
             define_line(at, "true 1");
