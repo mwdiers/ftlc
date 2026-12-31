@@ -15,8 +15,9 @@ namespace {
 struct ArmLimits {
     usize arm_insts, total_insts, selects;
 };
-constexpr ArmLimits arm_limits = {5, 8, 4};
 constexpr ArmLimits unpredictable_limits = {16, 24, 8};
+// On arm64 computing both sides costs little and a wrong guess much.
+constexpr ArmLimits arm_limits = arch_info.arch == Arch::A64 ? unpredictable_limits : ArmLimits{5, 8, 4};
 
 bool hoistable(const Inst* i, bool floats = false, bool wide = true) {
     if (rounding_math && raises_fp_flag(i)) return false;
