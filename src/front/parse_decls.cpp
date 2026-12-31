@@ -1597,6 +1597,9 @@ Type* Parser::struct_spec() {
                     slot = same;
                     return same;
                 }
+                if (!cxx() && slot && !anon)
+                    fatal(loc, "FTLC took 'struct {}' for an earlier file's struct of that name, but this file defines it "
+                               "differently (a compiler limitation)", String(interner().name(name)));
                 if (in_main) slot = nullptr, tu_distinct_tags_.insert(key);
             } else if (!slot && (def ? !prev->second.t->sd->complete
                                      : prev->second.pos == SIZE_MAX || tu_unit_defines_same(name, prev->second.pos))) {
@@ -6983,14 +6986,9 @@ Type* Parser::tu_same_class(u32 key, u32 name, SrcLoc loc) {
         return h;
     };
     if (k == SIZE_MAX && layout(it->second.pos) != layout(pos_)) return nullptr;
-    for (usize i = pos_, depth = 0; k == SIZE_MAX && !cxx() && !(tu_distinct_tags_.empty() && tu_distinct_typedefs_.empty()) && i + 1 < toks_.size(); ++i) {
-        const Token& t = toks_[i];
-        if (t.kind == Tok::LBrace) ++depth;
-        if (t.kind == Tok::Eof || (t.kind == Tok::RBrace && depth && --depth == 0)) break;
-        if (t.kind == Tok::Ident && tu_distinct_typedefs_.contains(t.sym)) return nullptr;
-        if ((t.kind == Tok::KwStruct || (t.kind == Tok::Ident && t.sym == S_union))
-            && toks_[i + 1].kind == Tok::Ident && toks_[i + 1].sym != name && tu_distinct_tags_.contains(toks_[i + 1].sym))
-            return nullptr;
+    if (k == SIZE_MAX && !cxx()) {
+        unit_defines_tag(name);
+        if (!c_same_meaning(it->second.pos, pos_, false)) return nullptr;
     }
     if (k == SIZE_MAX) {
         usize from = pos_;
@@ -7001,10 +6999,12 @@ Type* Parser::tu_same_class(u32 key, u32 name, SrcLoc loc) {
                 if ((toks_[i].kind == Tok::KwStruct || (toks_[i].kind == Tok::Ident && toks_[i].sym == S_union))
                     && toks_[i + 1].kind == Tok::Ident && toks_[i + 2].kind == Tok::LBrace) {
                     u32 nk = toks_[i + 1].sym;
-                    auto nested = c_tag_at_.find(u32(it->second.pos + (i + 2 - from)));
-                    if (nested != c_tag_at_.end() && !tags_.contains(nk)) {
-                        tags_[nk] = nested->second;
-                        tu_tag(nk, nested->second, loc);
+                    auto at = c_tag_at_.find(u32(it->second.pos + (i + 2 - from)));
+                    auto nested = tu_prev_tags_.find(nk);
+                    Type* nt = at != c_tag_at_.end() ? at->second : nested != tu_prev_tags_.end() ? nested->second.t : nullptr;
+                    if (nt && !tags_.contains(nk)) {
+                        tags_[nk] = nt;
+                        tu_tag(nk, nt, loc);
                     }
                 }
         return it->second.t;
@@ -7058,7 +7058,8 @@ bool Parser::unit_defines_tag(u32 name) {
     if (!tu_unit_defs_built_) {
         tu_unit_defs_built_ = true;
         Vec<String> scopes(1);
-        for (usize i = cxx() ? tu_start_ : pos_; i + 2 < toks_.size(); ++i) {
+        usize depth = 0;
+        for (usize i = cxx() ? tu_start_ : std::max(tu_start_, user_start_); i + 2 < toks_.size(); ++i) {
             const Token& t = toks_[i];
             if (t.kind == Tok::Eof || (t.kind == Tok::Ident && t.sym == sym_tu_end_)) break;
             if (cxx() && t.kind == Tok::KwNamespace) {
@@ -7075,23 +7076,98 @@ bool Parser::unit_defines_tag(u32 name) {
                 continue;
             }
             if (cxx() && t.kind == Tok::RBrace && scopes.size() > 1) scopes.pop_back();
+            if (t.kind == Tok::LBrace) ++depth;
+            if (t.kind == Tok::RBrace && depth) --depth;
+            if (!cxx() && t.kind == Tok::KwTypedef && depth == 0)
+                if (u32 n = c_typedef_name(i)) tu_unit_names_.push_back({n, i});
+            if (!cxx() && t.kind == Tok::KwEnum) {
+                usize b = i + 1 + (toks_[i + 1].kind == Tok::Ident);
+                if (toks_[b].kind == Tok::LBrace)
+                    for (usize j = b + 1, d = 1; d && toks_[j].kind != Tok::Eof; ++j) {
+                        if (d == 1 && toks_[j].kind == Tok::Ident
+                            && (toks_[j - 1].kind == Tok::Comma || toks_[j - 1].kind == Tok::LBrace))
+                            tu_unit_names_.push_back({toks_[j].sym, b});
+                        d += opens(toks_[j].kind), d -= closes(toks_[j].kind);
+                    }
+            }
             if (t.kind != Tok::KwStruct && t.kind != Tok::KwClass && !(t.kind == Tok::Ident && t.sym == S_union))
                 continue;
-            if (toks_[i + 1].kind != Tok::Ident || i < pos_) continue;
+            if (toks_[i + 1].kind != Tok::Ident || (cxx() && i < pos_)) continue;
             usize k = i + 2;
             if (toks_[k].kind == Tok::Ident && toks_[k].sym == S_final) ++k;
             if (toks_[k].kind == Tok::LBrace || (toks_[k].kind == Tok::Colon && toks_[k + 1].kind != Tok::Colon))
                 tu_unit_defs_.push_back({toks_[i + 1].sym, k, scopes.back()});
         }
     }
+    if (!cxx() && !tu_unit_names_built_) {
+        tu_unit_names_built_ = true;
+        c_unit_starts_.push_back(std::max(tu_start_, user_start_));
+        for (auto& [sym, at] : tu_unit_names_) c_name_defs_[sym].push_back(at);
+        for (const UnitTagDef& d : tu_unit_defs_) c_tag_defs_[d.name].push_back(d.pos);
+    }
     return any_of(tu_unit_defs_, [&](const UnitTagDef& d) { return d.name == name; });
+}
+
+// The name a C typedef at token `i` declares: `typedef T name;`, `typedef T name[n];` or `typedef R (*name)(...);`.
+u32 Parser::c_typedef_name(usize i) const {
+    u32 name = 0;
+    for (usize depth = 0; ++i + 1 < toks_.size();) {
+        const Token& t = toks_[i];
+        if (t.kind == Tok::Eof || (depth == 0 && t.kind == Tok::Semi)) return name;
+        if (depth == 0 && t.kind == Tok::LParen && toks_[i + 1].kind == Tok::Star && toks_[i + 2].kind == Tok::Ident)
+            return toks_[i + 2].sym;
+        if (depth == 0 && t.kind == Tok::Ident && t.sym != sym_ftl_alignas_ && t.sym != S___ftl_packed) name = t.sym;
+        if (t.kind == Tok::LBrace || t.kind == Tok::LParen || t.kind == Tok::LBrack) ++depth;
+        if ((t.kind == Tok::RBrace || t.kind == Tok::RParen || t.kind == Tok::RBrack) && depth) --depth;
+    }
+    return 0;
+}
+
+// Whether the declaration at `now` in this C unit means what the same tokens at `prev` meant in an earlier unit:
+// the tokens agree, and so do this unit's definitions of every typedef and tag they name.
+bool Parser::c_same_meaning(usize prev, usize now, bool to_semi) {
+    if (prev == now) return true;
+    if (tu_first_difference(prev, now, to_semi) != SIZE_MAX) return false;
+    for (usize i = now, depth = 0;; ++i) {
+        const Token& t = toks_[i];
+        if (t.kind == Tok::Eof || (to_semi && depth == 0 && t.kind == Tok::Semi)) return true;
+        if (t.kind == Tok::LBrace) ++depth;
+        if (t.kind == Tok::RBrace && depth && --depth == 0) return true;
+        if (t.kind != Tok::Ident) continue;
+        bool tag = i && (toks_[i - 1].kind == Tok::KwStruct || (toks_[i - 1].kind == Tok::Ident && toks_[i - 1].sym == S_union));
+        if (tag && toks_[i + 1].kind == Tok::LBrace) continue;
+        const auto& names = tag ? c_tag_defs_ : c_name_defs_;
+        auto it = names.find(t.sym);
+        if (it == names.end()) continue;
+        auto in_unit_of = [&](usize at) {
+            auto u = std::ranges::upper_bound(c_unit_starts_, at);
+            usize lo = u == c_unit_starts_.begin() ? 0 : u[-1], hi = u == c_unit_starts_.end() ? SIZE_MAX : *u;
+            auto d = std::ranges::lower_bound(it->second, lo);
+            return d == it->second.end() || *d >= hi ? SIZE_MAX : *d;
+        };
+        usize a = in_unit_of(prev), b = in_unit_of(now);
+        if (a == SIZE_MAX && b == SIZE_MAX) continue;
+        if (a == SIZE_MAX || b == SIZE_MAX) {
+            if (tag) continue;
+            return false;
+        }
+        auto [memo, fresh] = c_meaning_.try_emplace({a, b}, true);
+        if (fresh && !c_same_meaning(a, b, toks_[b].kind == Tok::KwTypedef)) {
+            erase_if(c_meaning_, [](const auto& e) { return e.second; });
+            c_meaning_[{a, b}] = false;
+            return false;
+        }
+        if (!fresh && !memo->second) return false;
+    }
 }
 
 bool Parser::tu_unit_defines_same(u32 name, usize pos) {
     unit_defines_tag(name);
+    if (!cxx())
+        return none_of(tu_unit_defs_, [&](const UnitTagDef& d) { return d.name == name && !c_same_meaning(pos, d.pos, false); });
     String here = ns_prefix(cur_ns_);
     for (const UnitTagDef& d : tu_unit_defs_)
-        if (d.name == name && (!cxx() || d.scope == here) && tu_first_difference(pos, d.pos) != SIZE_MAX) return false;
+        if (d.name == name && d.scope == here && tu_first_difference(pos, d.pos) != SIZE_MAX) return false;
     return true;
 }
 

@@ -805,6 +805,26 @@ bool Parser::distinct_pointees(Type* a, Type* b) {
     return !same_type(a, b);
 }
 
+// C 6.2.7: struct types of two translation units are compatible when their tags, members and layout agree.
+bool Parser::c_compatible_structs(const StructDef* a, const StructDef* b, const Type* ta, const Type* tb) {
+    if (lex_options.cxx || a->name != b->name || a->is_union != b->is_union || a->def_unit == b->def_unit) return false;
+    if (!a->complete || !b->complete || ta->size != tb->size
+        || a->fields.size() != b->fields.size())
+        return false;
+    thread_local Vec<Pair<const StructDef*, const StructDef*>> open;
+    for (const auto& [x, y] : open)
+        if ((x == a && y == b) || (x == b && y == a)) return true;
+    open.push_back({a, b});
+    bool same = true;
+    for (usize i = 0; same && i < a->fields.size(); ++i) {
+        const Field &x = a->fields[i], &y = b->fields[i];
+        same = x.name == y.name && x.offset == y.offset && x.bit_width == y.bit_width && x.bit_offset == y.bit_offset
+            && same_type(x.ty, y.ty);
+    }
+    open.pop_back();
+    return same;
+}
+
 #if defined(__clang__)
 template <class F>
 u64 flag_mask(F set) {
@@ -846,7 +866,8 @@ bool Parser::same_type(Type* a, Type* b) {
     if (a->kind == TypeKind::Ptr) return a->nullp == b->nullp && same_type(a->base, b->base);
     if (a->kind == TypeKind::Struct)
         return a->sd == b->sd || (a->is_vector() && b->is_vector() && same_type(a->base, b->base))
-            || (a->is_string() && b->is_string());
+            || (a->is_string() && b->is_string())
+            || (a->sd && b->sd && c_compatible_structs(a->sd, b->sd, a, b));
     if (a->kind == TypeKind::Func)
         return a->nx == b->nx && a->fn_const == b->fn_const && a->fn_vol == b->fn_vol && same_signature(a, b) && same_type(a->base, b->base);
     if (a->kind == TypeKind::Array) return a->count == b->count && same_type_cv(a->base, b->base);
@@ -2653,7 +2674,8 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
                 if (u.first == S_assign && u.second->is_struct()
                     && (u.second->sd == r->ty->sd || is_base_of(u.second, r->ty, nullptr)))
                     return assign(deref(cast(addr_of(l), ptr(u.second)), l->loc), r);
-        if (!r->ty->is_struct() || (r->ty->sd != l->ty->sd && !is_base_of(l->ty, r->ty, nullptr))) {
+        if (!r->ty->is_struct() || (r->ty->sd != l->ty->sd && !is_base_of(l->ty, r->ty, nullptr)
+                                    && (cxx() || !same_type(l->ty, r->ty)))) {
             Vec<Expr*> a{r};
             Var* t = new_temp(l->ty, r->loc);
             Expr* init = cxx() ? construct(l->ty, var_ref(t, r->loc), a, r->loc, in_runtime() ? InitKind::Direct : InitKind::Copy) : nullptr;
