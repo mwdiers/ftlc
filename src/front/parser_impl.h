@@ -4,6 +4,7 @@
 #pragma once
 
 #include "arch/x64/att_asm.h"
+#include "arch/a64/gas_asm.h"
 #include "front/hooks.h"
 #include "front/conversion_sequence.h"
 #include "front/parser.h"
@@ -3423,6 +3424,27 @@ class Parser : TokenCursor, ParseState, SoftState {
         Expr* e;
         String name;
     };
+    struct AsmReg { // an operand and where the code of the statement has it
+        AsmOperand* o;
+        bool out, in;
+        char kind = 0;
+        int reg = -1;
+        int match = -1;
+        i64 imm = 0;
+        usize slot = 0;
+        String cc{}, sym{}; // sym: of an "i" operand that is an address
+        bool abcd = false, any = false; // any: memory will do too
+        bool raw = false, zero = false; // arm64: the bytes of a float or structure in an x register; a "Z" constant
+        int top = 32;                   // arm64: only vector registers below this one
+    };
+    Stmt* asm_run(Vec<AsmReg>& ops, bool direct, usize nslots, usize goto_slot, String code, bool dual,
+                  const Vec<u32>& labels, SrcLoc loc);
+    template <class F>
+    Stmt* asm_gotos(Stmt* s, F&& target, const Vec<u32>& labels, SrcLoc loc);
+    Stmt* asm_run_in_registers(Vec<AsmReg>& ops, int goto_reg, u64 changed, const String& code, const Vec<u32>& labels,
+                               SrcLoc loc);
+    Stmt* asm_blob_a64(const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOperand>& ins, const Vec<String>& clobbers,
+                       const Vec<u32>& labels, SrcLoc loc);
     Stmt* a64_system_asm(StringView t, const Vec<AsmOperand>& outs, const Vec<AsmOperand>& ins, SrcLoc loc);
     Stmt* asm_bit_idiom(const String& t, const Vec<AsmOperand>& outs, const Vec<AsmOperand>& ins,
                         const Vec<String>& clobbers, SrcLoc loc);
@@ -3442,8 +3464,10 @@ class Parser : TokenCursor, ParseState, SoftState {
             i64 addend;
             int width;
             u32 line;
+            int shift = 0;
         };
         Vec<DataRef> data_refs;
+        UnorderedMap<String, usize> labels; // of the code
     };
     Vec<AsmFile> asm_files_;
     UnorderedMap<u32, Pair<usize, usize>> asm_funcs_;
@@ -3462,6 +3486,32 @@ class Parser : TokenCursor, ParseState, SoftState {
         g->data().resize(max<usize>(g->data().size(), ty->size));
     }
     void define_asm_functions();
+    void define_asm_calls_by_id();
+    Pair<Func*, i64> asm_label_of(const Var* v);
+    void reach_asm_variables();
+    Func* asm_variadic_stub(Func* f, SrcLoc loc);
+    Func* asm_by_id_ = nullptr;
+    // Functions defined by assembly but declared f(x, ...) or f(void), and their code; calls through a pointer of another
+    // type pass what that type says.
+    UnorderedMap<Func*, usize> asm_variadic_, asm_no_params_;
+    UnorderedMap<Func*, Func*> asm_wide_views_[2];
+    static const usize* asm_code_of(Func* f, const UnorderedMap<Func*, usize>& of);
+    Func* asm_view(Func* f, usize code, Type* fty);
+    struct AsmCall { // a call f(x, ...) of a function that assembly may define
+        Expr* call;
+        Func *in, *callee;
+        Vec<Expr*> args;
+        usize fixed;
+    };
+    Vec<AsmCall> asm_calls_;
+    void asm_variadic_calls();
+    void define_late_asm();
+    usize asm_resolved_ = 0;
+    bool asm_outline_ = false; // the asm statement names symbols: its code becomes a function
+    Func* asm_host_ = nullptr;
+    UnorderedMap<String, Pair<Func*, Var*>> asm_named_; // "i" operands
+    bool asm_symbol(Expr* e, String& name);
+    void asm_host(String code, Vec<AsmSymRef> refs, SrcLoc loc);
     u32 asm_label(u32 sym, SrcLoc loc) const {
         auto it = lx_.asm_labels.find(u64{sym} << 32 | loc.line);
         return it == lx_.asm_labels.end() || depth() != 0 || in_runtime() ? 0 : it->second;
@@ -3552,7 +3602,7 @@ class Parser : TokenCursor, ParseState, SoftState {
         Type* fty;
         usize built_fns, built_cls;
         usize built_wide = 0;
-        UnorderedMap<Func*, Func*> thunks;
+        UnorderedMap<Func*, Func*> thunks, asm_views{};
         String sk{}, c_key{};
         Vec<Func*> open_fns{};
         usize open_scanned = 0, open_epoch = 0;
@@ -4357,6 +4407,18 @@ class Parser : TokenCursor, ParseState, SoftState {
         return f->ty->variadic && (!f->cls || !f->runtime);
     }
     Vec<Expr*> pack_varargs(Vec<Expr*> args, usize fixed, SrcLoc loc);
+    static constexpr bool asm_variadic_abi = (arch_info.arch == Arch::A64 || target_is_x64) && target_os_linux;
+    Var* asm_lists_ = nullptr;
+    bool asm_lists_made_ = false, asm_lists_known_ = false;
+    struct AsmVaArg { // the first of its temporaries, which are dropped too
+        Expr* e;
+        Func* fn;
+        Var* first;
+        usize count;
+    };
+    Vec<AsmVaArg> asm_va_args_;
+    Var* asm_lists() { return asm_lists_ ? asm_lists_ : asm_lists_ = arena().make<Var>(); } // stands for the gate
+    Expr* asm_va_arg(Expr* ap, Type* t, i64 step, bool by_ptr, SrcLoc loc);
     Expr* rt_call(StringView name, Vec<Expr*> args, SrcLoc loc) { return call(rt(name), std::move(args), loc); }
     Expr* rt_call(HookId h, Vec<Expr*> args, SrcLoc loc) { return call(rt(h), std::move(args), loc); }
     Expr* ref_bind_addr(Expr* e, Type* rt = nullptr);
@@ -4473,7 +4535,10 @@ class Parser : TokenCursor, ParseState, SoftState {
         Var* v;
     };
     Vec<WrGated> wr_gated_;
-    bool wr_open(const Var* v) const { return unit_langs_ || v->written || v->addr_taken || v->has_init; }
+    bool wr_open(const Var* v) const {
+        if (v == asm_lists_) return asm_lists_made_;
+        return unit_langs_ || v->written || v->addr_taken || v->has_init;
+    }
     void empty_if(Stmt* s);
     void finish_gates();
     Expr* sf_const(Type* t, SfBits b, SrcLoc loc);

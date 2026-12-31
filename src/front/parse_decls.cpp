@@ -5264,6 +5264,44 @@ u32 Parser::declared_operator(usize p) const {
     return 0;
 }
 
+// macOS: the assembly name of C's `f` is `_f`. Gives the symbols that `text` exports under such names their C names.
+static void c_symbol_names(String& text) {
+    auto in_name = [](char c) { return std::isalnum(u8(c)) || c == '_' || c == '.' || c == '$'; };
+    UnorderedSet<String> exported;
+    for (StringView line : asm_split(text, '\n'))
+        for (StringView l : asm_split(line, ';')) { // an expanded macro stays on one line
+            l = asm_trim(l);
+            usize sp = min(l.find_first_of(" \t"), l.size());
+            if (StringView d = l.substr(0, sp); d != ".globl" && d != ".global" && d != ".private_extern") continue;
+            for (StringView n : asm_split(l.substr(sp), ','))
+                if (n = asm_trim(n); n.size() > 1 && n[0] == '_') exported.insert(String(n));
+        }
+    if (exported.empty()) return;
+    UnorderedSet<String> locals;
+    for (const String& n : exported)
+        for (usize at = 0, len = n.size() - 1; (at = text.find(n.substr(1) + ":", at)) != String::npos; at += len)
+            if (at == 0 || !in_name(text[at - 1])) locals.insert(n.substr(1));
+    String out;
+    bool first = true; // the next word is a statement's first: a label or an instruction
+    for (usize i = 0; i < text.size();) {
+        usize e = i;
+        while (e < text.size() && in_name(text[e])) ++e;
+        if (e == i) {
+            if (text[i] == '\n' || text[i] == ';' || text[i] == ':') first = true;
+            out += text[i++];
+            continue;
+        }
+        String word = text.substr(i, e - i);
+        bool label = e < text.size() && text[e] == ':';
+        if (exported.contains(word)) out += StringView(word).substr(1);
+        else if ((label || !first) && locals.contains(word)) out += word + ".asm"; // not C's symbol of that name
+        else out += word;
+        first = false;
+        i = e;
+    }
+    text = std::move(out);
+}
+
 void Parser::file_scope_asm() {
     SrcLoc loc = next().loc();
     expect(Tok::LParen);
@@ -5276,6 +5314,7 @@ void Parser::file_scope_asm() {
         u32 n = loc.line;
         for (StringView l : asm_split(text, '\n')) diag_set_line_text(n++, String(l));
     }
+    if constexpr (arch_info.arch == Arch::A64) text = a64_plain_immediates(text);
     usize bad = 0;
     if (String expanded, err = asm_expand(text, expanded, &bad); err.empty()) text = std::move(expanded);
     else fatal(SrcLoc{by_line ? loc.line + u32(bad) : loc.line, 1}, "file-scope asm: {}", err);
@@ -5288,6 +5327,7 @@ void Parser::file_scope_asm() {
         else if (open == 1 && text[i] == '*' && text[i + 1] == '/') open = 0, text[i] = text[i + 1] = ' ', ++i;
         else if (open == 1 && text[i] != '\n') text[i] = ' ';
     }
+    if constexpr (target_os_macos) c_symbol_names(text);
     usize file = asm_files_.size();
     asm_files_.emplace_back().loc = loc;
     AsmFile& af = asm_files_.back();
@@ -5306,7 +5346,7 @@ void Parser::file_scope_asm() {
             if (d.starts_with("lea"))
                 if (usize at = st.find("(%rip)"); at != StringView::npos)
                     addressed.emplace(trim(st.substr(sp, at - sp)));
-            if (sp != StringView::npos && (d == ".globl" || d == ".global" || d == ".weak"))
+            if (sp != StringView::npos && (d == ".globl" || d == ".global" || d == ".weak" || d == ".private_extern"))
                 for (StringView n : asm_split(trim(st.substr(sp, st.find('#') - sp)), ','))
                     if (!trim(n).empty()) {
                         globals.emplace(trim(n));
@@ -5323,7 +5363,7 @@ void Parser::file_scope_asm() {
     Vec<u8> bytes;
     u32 align = 1, pending_align = 1;
     bool blob = false;
-    enum Sec : u8 { Unset, Text, Data, Skip } sec = Unset, prev = Unset, unset_as = Unset;
+    enum Sec : u8 { Unset, Text, Data, Skip } sec = own_labels && arch_info.arch == Arch::A64 ? Text : Unset, prev = Unset, unset_as = Unset;
     bool tls = false;
     Vec<Sec> pushed;
     Vec<String> unset_labels;
@@ -5433,7 +5473,9 @@ void Parser::file_scope_asm() {
             usize e = v.find(',');
             StringView one = trim(v.substr(0, e));
             i64 x = 0;
-            if (!asm_number(one, x)) {
+            if (AsmDifference d; !asm_number(one, x) && asm_difference(one, d)) {
+                af.data_refs.push_back({nullptr, bytes.size(), d.plus, d.minus, d.add, width, loc.line, d.shift});
+            } else if (!asm_number(one, x)) {
                 AsmFile::DataRef r{nullptr, bytes.size(), "", "", 0, width, loc.line};
                 usize m = one.find('-', 1), p = one.find('+', 1);
                 r.sym = String(trim(one.substr(0, min(m, p))));
@@ -5461,7 +5503,7 @@ void Parser::file_scope_asm() {
         auto op = [&](StringView m) {
             return l.size() >= m.size() && std::equal(m.begin(), m.end(), l.begin(), [](char a, char b) { return a == (b | 0x20); });
         };
-        af.indirect |= (op("call") || op("jmp")) && l.contains('*');
+        af.indirect |= ((op("call") || op("jmp")) && l.contains('*')) || (arch_info.arch == Arch::A64 && op("blr"));
         code += l, code += '\n';
         code_lines.push_back(loc.line);
     };
@@ -5485,7 +5527,7 @@ void Parser::file_scope_asm() {
     };
     auto is_data = [](StringView d) {
         return asm_data_width(d) || d == ".zero" || d == ".space" || d == ".skip" || d == ".ascii" || d == ".asciz"
-            || d == ".string" || d == ".incbin" || d == ".fill" || d == ".comm" || d == ".lcomm" || d == ".double" || d == ".float";
+            || d == ".string" || d == ".base64" || d == ".incbin" || d == ".fill" || d == ".comm" || d == ".lcomm" || d == ".double" || d == ".float";
     };
     String code_object;
     u32 code_align_seen = 1;
@@ -5532,7 +5574,7 @@ void Parser::file_scope_asm() {
                 if (unset_as == Unset) unset_labels.push_back(l);
                 else if (unset_as == Text) text_line(l + ":");
                 else data_label(l);
-            } else if (sec == Text && code_object.empty() && objects.contains(l) && globals.contains(l)) {
+            } else if (sec == Text && arch_info.arch != Arch::A64 && code_object.empty() && objects.contains(l) && globals.contains(l)) { // adr needs it near
                 sec = Data, code_object = l, pending_align = max(pending_align, code_align_seen);
                 data_label(l);
             } else if (sec == Text) {
@@ -5552,7 +5594,8 @@ void Parser::file_scope_asm() {
             set_section(Text);
             continue;
         }
-        if (dir == ".data" || dir == ".rodata" || dir == ".bss") {
+        if (dir == ".data" || dir == ".rodata" || dir == ".bss"
+            || (arch_info.arch == Arch::A64 && (dir == ".const_data" || dir == ".const" || dir == ".cstring" || dir.starts_with(".literal")))) {
             set_section(Data);
             continue;
         }
@@ -5572,6 +5615,11 @@ void Parser::file_scope_asm() {
                 }
                 return false;
             };
+            if (sn.starts_with("__")) { // Mach-O: segment,section,type,attributes
+                StringView rest = arg.substr(min(arg.find(','), arg.size() - 1) + 1), sect = trim(rest.substr(0, rest.find(',')));
+                set_section(sn == "__DWARF" || sn == "__LD" ? Skip : sect == "__text" || arg.contains("pure_instructions") ? Text : Data);
+                continue;
+            }
             set_section(sn.starts_with(".note") || sn.starts_with(".comment") || sn.starts_with(".debug") || sn.starts_with(".eh_frame")
                                 || (sn.starts_with(".gnu") && !sn.starts_with(".gnu.linkonce"))
                                 || (sn == ".discard" && !defines_label(all.substr(0, all.find(".popsection"))))
@@ -5597,8 +5645,8 @@ void Parser::file_scope_asm() {
         if (dir == ".intel_syntax") fatal_unsupported(loc, Unsupported::intel_syntax);
         if (dir == ".ftl_assembly_file" || dir == ".global" || dir == ".globl" || dir == ".type" || dir == ".size"
             || dir == ".local" || dir == ".symver" || dir.starts_with(".cfi_") || dir == ".file" || dir == ".loc"
-            || dir == ".ident" || dir == ".hidden" || dir == ".internal" || dir == ".protected" || dir == ".weak"
-            || dir == ".extern" || dir == ".att_syntax" || dir == ".code64" || sec == Skip) {
+            || dir == ".ident" || dir == ".hidden" || dir == ".private_extern" || dir == ".internal" || dir == ".protected" || dir == ".weak"
+            || dir == ".extern" || dir == ".build_version" || dir == ".subsections_via_symbols" || dir == ".loh" || dir == ".prefalign" || dir.starts_with(".aeabi_") || dir == ".addrsig" || dir == ".addrsig_sym" || dir == ".att_syntax" || dir == ".code64" || sec == Skip) {
             continue;
         }
         bool aligning = dir == ".balign" || dir == ".p2align" || dir == ".align";
@@ -5609,6 +5657,8 @@ void Parser::file_scope_asm() {
                 else data_label(l);
         }
         Sec now = sec == Unset ? unset_as : sec;
+        if (now == Text && dir == ".zerofill") now = Data;
+        if (now == Data && arch_info.arch == Arch::A64 && dir == ".inst") dir = ".long";
         bool code_bytes = now == Text && is_data(dir) && !asm_data_width(dir) && dir != ".incbin" && dir != ".comm"
                        && dir != ".lcomm";
         if (now == Text && aligning) {
@@ -5629,9 +5679,10 @@ void Parser::file_scope_asm() {
         if (aligning) {
             Vec<StringView> f = asm_split(arg, ',');
             u64 n = number(f[0]);
-            if (dir != ".p2align" && (n & (n - 1)))
+            bool log2 = dir == ".p2align" || (arch_info.arch == Arch::A64 && dir == ".align");
+            if (!log2 && (n & (n - 1)))
                 fatal(loc, "file-scope asm: alignment not a power of 2 in '{}'", line);
-            u32 a = dir == ".p2align" ? u32{1} << min<u64>(n, 12) : max<u32>(u32(n), 1);
+            u32 a = log2 ? u32{1} << min<u64>(n, 12) : max<u32>(u32(n), 1);
             if (name.empty() || !bytes.empty()) {
                 if (!name.empty()) {
                     u8 fill = f.size() > 1 && !trim(f[1]).empty() ? u8(number(f[1])) : 0;
@@ -5645,6 +5696,15 @@ void Parser::file_scope_asm() {
             } else {
                 align = max(align, a);
             }
+        } else if (dir == ".zerofill") { // segment,section,name,size,log2 alignment
+            Vec<StringView> a = asm_split(arg, ',');
+            if (a.size() < 4) fatal(loc, "file-scope asm: '{}' needs a section, a name and a size", dir);
+            flush();
+            name = String(trim(a[2]));
+            align = a.size() > 4 ? u32{1} << min<u64>(number(a[4]), 12) : 1;
+            block_labels.push_back({name, 0});
+            bytes.resize(size_arg(a[3]));
+            flush();
         } else if (dir == ".comm" || dir == ".lcomm") {
             Vec<StringView> a = asm_split(arg, ',');
             if (a.size() < 2)
@@ -5699,11 +5759,23 @@ void Parser::file_scope_asm() {
             u64 v = a.size() > (fill ? 2u : 1u) ? number(a[fill ? 2 : 1]) : 0;
             for (u64 k = 0; k < n; ++k)
                 for (u64 b = 0; b < size; ++b) bytes.push_back(u8(v >> (8 * b)));
-        } else if (dir == ".ascii" || dir == ".asciz" || dir == ".string") {
+        } else if (dir == ".ascii" || dir == ".asciz" || dir == ".string" || dir == ".base64") {
             for (StringView rest = arg;;) {
                 String str = quoted(rest);
+                if (dir == ".base64") {
+                    String text = exchange(str, {});
+                    while (text.ends_with('=')) text.pop_back();
+                    u32 v = 0;
+                    int bits = 0;
+                    for (char c : text) {
+                        usize k = StringView("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/").find(c);
+                        if (k == StringView::npos) fatal(loc, "file-scope asm: '{}' in '.base64' is not base64", text);
+                        v = v << 6 | u32(k), bits += 6;
+                        if (bits >= 8) bits -= 8, str += char(v >> bits);
+                    }
+                }
                 bytes.insert(bytes.end(), str.begin(), str.end());
-                if (dir != ".ascii") bytes.push_back(0);
+                if (dir != ".ascii" && dir != ".base64") bytes.push_back(0);
                 if ((rest = trim(rest)).empty()) break;
                 if (rest[0] != ',')
                     fatal(loc, "file-scope asm: '{}' after a string", rest);
@@ -5727,15 +5799,19 @@ void Parser::file_scope_asm() {
         init_fns_.push_back({f, false, 0});
     }
     if (code_lines.empty()) return;
-    if constexpr (!target_is_x64)
+    constexpr bool a64 = arch_info.arch == Arch::A64;
+    if constexpr (!target_is_x64 && !a64)
         fatal(loc, "file-scope asm functions for target {} are not supported by FTLC yet", target_name());
     String out;
+    UnorderedSet<String> exported;
+    for (const String& n : globals) exported.insert(n);
     Vec<Pair<String, usize>> labels;
     usize code_align = 1, failed = 0;
-    if (String err = assemble_att(code, out, &af.ext, &labels, &code_align, &failed); !err.empty())
+    if (String err = (a64 ? assemble_a64 : assemble_att)(code, out, &af.ext, &labels, &code_align, &failed, &exported); !err.empty())
         fatal(SrcLoc{code_lines[min(failed, code_lines.size() - 1)], 1},
               "cannot assemble this file-scope asm: {}", err);
-    out += "\x0F\x0B";
+    if constexpr (a64) out += StringView("\0\0\x20\xD4", 4);
+    else out += "\x0F\x0B";
     lx_.strings.push_back(std::move(out));
     af.code = lx_.strings.size() - 1;
     af.host = arena().make<Func>();
@@ -5744,6 +5820,7 @@ void Parser::file_scope_asm() {
     af.host->loc = loc;
     prog_.funcs.push_back(af.host);
     if (code_align > 16) prog_.fn_align[af.host] = u32(code_align);
+    for (const auto& [l, pos] : labels) af.labels[l] = pos;
     for (const auto& [l, pos] : labels)
         if (visible(l)) {
             u32 s = interner().intern(l);

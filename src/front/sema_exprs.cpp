@@ -256,6 +256,8 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     if (f->runtime && cxx() && !args.empty() && e->ty->is_ptr() && !(e->ty->pcv & Type::cv_const) && !in_runtime()
         && c_const_result(f) && (decayed_type(args[0])->pcv & Type::cv_const))
         e->ty = ptr(Types::qual(e->ty->base, e->ty->pcv | Type::cv_const));
+    Vec<Expr*> given; // the arguments before they are packed, if the function may turn out to be assembly
+    const bool maybe_asm = packs_varargs(f) && !unevaluated() && !f->runtime && !f->body && fn_;
     for (usize i = 0; i < args.size(); ++i) {
         if (!written || i >= ps.size())
             ;
@@ -276,6 +278,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                     break;
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
+        if (maybe_asm) given.push_back(args[i]);
     }
     if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {
@@ -296,6 +299,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
         exc_calls_.push_back({e, fn_, temps_.size(), nullptr, outer, slot});
     }
     e->set_args(std::move(args));
+    if (maybe_asm) asm_calls_.push_back({e, fn_, f, std::move(given), ps.size()});
     if (f->constexpr_kind == 3 && cxx()) return immediate_call(e);
     return e;
 }

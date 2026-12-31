@@ -239,6 +239,21 @@ static_assert(sizeof(Inst) == 64, "Inst: one cache line");
 [[nodiscard]] inline AsmOp asm_kind(const Inst* i) { return asm_imm_kind(i->imm); }
 [[nodiscard]] inline i64 asm_arg(const Inst* i) { return asm_imm_arg(i->imm); }
 inline constexpr u32 asm_plain_access = 16;
+// The parts of an AsmOp::RegBlob.
+struct AsmRegs {
+    u32 n_in, n_out;
+    const char *in, *out;
+    u64 changed;
+    StringView code;
+};
+[[nodiscard]] inline AsmRegs asm_regs(const Vec<String>& strings, const Inst* i) {
+    const String& s = strings[asm_arg(i) & 0x7FFFFFFF];
+    AsmRegs r{u8(s[0]), u8(s[1]), s.data() + 2, s.data() + 2 + u8(s[0]), 0, {}};
+    usize at = 2 + r.n_in + r.n_out;
+    std::memcpy(&r.changed, s.data() + at, 8);
+    r.code = StringView(s).substr(at + 8);
+    return r;
+}
 [[nodiscard]] inline bool is_asm(const Inst* i, AsmOp k) { return i->op == Op::Syscall && asm_kind(i) == k; }
 
 struct alignas(64) Block {
@@ -479,6 +494,7 @@ struct Function {
     bool reachable = false;
     bool avx512_target = false;
     u32 decl_line = 0;
+    ThinVec<u8> arg_bytes; // arm64: each parameter's size in C, | 0x80 when narrow and signed
     ThinVec<u8> restrict_params;
     ThinVec<u32> deref_params;
     u64 asm_impossible_at = 0;
@@ -537,8 +553,11 @@ struct Function {
     bool exc_always = false;
     bool loops = false;
     i8 dispatch_arg = -1;
-    bool constant_p = false;
-    bool naked_asm = false;
+    bool constant_p : 1 = false;
+    bool naked_asm : 1 = false;
+    bool asm_called = false; // set by the threads that lower its callers, so not a bit next to others
+    // Code FTLC did not generate is on the other side of the call: arguments follow the platform's C ABI.
+    [[nodiscard]] bool platform_args() const { return naked_asm || undefined || asm_called; }
     u8 lowered_scan = 0;
     u8 wide_insts = 0;
     bool cross_valid = false;
@@ -606,7 +625,7 @@ struct Function {
     }
 };
 #ifndef FTL_CHECKED
-static_assert(sizeof(void*) != 8 || sizeof(Function) == 496 + sizeof(String), "Function: 520 bytes (ftlc)");
+static_assert(sizeof(void*) != 8 || sizeof(Function) == 504 + sizeof(String), "Function: 528 bytes (ftlc)");
 #endif
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Inst*) { return usize(f.next_id); }
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Block*) { return f.blocks.size(); }
@@ -848,6 +867,14 @@ struct Global {
         i32 string_index;
         i32 global_index = -1;
         i64 addend = 0;
+        const Function* code = nullptr; // see Var::Reloc
+        bool relative = false;
+        u8 width = 8;
+        // The address of code that was left out is 0.
+        void put_code(u8* at, u64 text, u64 object) const {
+            u64 v = code->text_pos < 0 ? 0 : text + u64(code->text_pos) + u64(addend) - (relative ? object : 0);
+            for (u32 k = 0; k < width; ++k) at[k] = u8(v >> (8 * k));
+        }
     };
     Vec<Reloc> relocs;
 };

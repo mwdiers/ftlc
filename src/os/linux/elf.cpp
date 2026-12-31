@@ -179,6 +179,7 @@ struct SymbolData {
             && r.kind != RelocKind::A64MovTpOff32 && r.kind != RelocKind::A64AdrPage21
             && r.kind != RelocKind::A64TpSub12)
             continue;
+        if (r.kind == RelocKind::A64AdrPage21 && r.func) continue;
         if (img.pie && r.kind == RelocKind::Abs32)
             fatal("an asm block uses the absolute address of '{}', which -pie does not allow: make it rip-relative or "
                   "link with -no-pie", r.is_string ? StringView("a string") : StringView(m.globals[r.index].name));
@@ -365,6 +366,10 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         const auto& g = m.globals[i];
         if (g.zero || !glob_live[i]) continue;
         for (auto& r : g.relocs) {
+            if (r.code) {
+                r.put_code(image_at(glob_addr[i]) + r.offset, image_base + text_off, glob_addr[i]);
+                continue;
+            }
             u64 v = (r.global_index >= 0 ? glob_addr[r.global_index] : str_addr[r.string_index])
                 + u64(r.addend);
             std::memcpy(image_at(glob_addr[i]) + r.offset, &v, 8);
@@ -415,7 +420,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::A64Call26: {
                 if (r.func->text_pos < 0 && r.func->undefined) break;
                 if (r.func->text_pos < 0) fatal("internal: call to unemitted function '{}'", r.func->name);
-                i64 off = r.func->text_pos - i64(r.at);
+                i64 off = r.func->text_pos + r.addend - i64(r.at);
                 if (off >= (i64{1} << 27) || off < -(i64{1} << 27)) fatal("text too large for a64 branches");
                 patch_or(r.at, u32(off >> 2) & 0x3FFFFFF);
                 break;
@@ -453,7 +458,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::A64AdrPage21:
             case RelocKind::A64Lo12: {
                 if constexpr (arch_info.arch != Arch::A64) break;
-                u64 addr = (r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend);
+                u64 addr = (r.func ? image_base + text_off + u64(r.func->text_pos) : r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend);
                 if (r.kind == RelocKind::A64AdrPage21) {
                     i64 pages = i64(addr >> 12) - i64((image_base + text_off + r.at) >> 12);
                     if (pages >= i64{1} << 20 || pages < -(i64{1} << 20)) fatal("data segment too far for adrp");

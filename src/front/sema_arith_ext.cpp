@@ -68,6 +68,14 @@ void Parser::finish_gates() {
                 for (Stmt* s : thr_used_ifs_) empty_if(s);
             for (Expr* e : thr_printfs_) *e = threads ? *e->b : *e->c;
             thr_printfs_.clear();
+            for (AsmVaArg& a : asm_va_args_) {
+                if (!asm_lists_made_ && a.count)
+                    if (auto v = std::ranges::find(a.fn->locals, a.first); v != a.fn->locals.end())
+                        a.fn->locals.erase(v, v + isize(a.count));
+                *a.e = asm_lists_made_ ? *a.e->b : *a.e->c;
+            }
+            asm_va_args_.clear();
+            asm_lists_known_ = true;
             thr_known_ = threads;
             if (!ld_used_)
                 for (Stmt* s : ld_used_ifs_) empty_if(s);

@@ -477,6 +477,10 @@ struct Var {
         i32 string_index;
         Var* target = nullptr;
         i64 addend = 0;
+        // Assembly's data: the address of `code` + addend, or with `relative` its distance from this object, in `width` bytes.
+        Func* code = nullptr;
+        bool relative = false;
+        u8 width = 8;
     };
     struct Rare {
         struct Func* cleanup = nullptr;

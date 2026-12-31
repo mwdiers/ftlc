@@ -1687,9 +1687,31 @@ Stmt* Parser::fp_raw_test(Func* raw, Func* in, Type* rt, SrcLoc loc, const Var* 
     else r->expr = c, s->body = r;
     return s;
 }
+const usize* Parser::asm_code_of(Func* f, const UnorderedMap<Func*, usize>& of) {
+    if (of.empty()) return nullptr;
+    auto it = of.find(f);
+    while (it == of.end() && f->link) f = f->link, it = of.find(f); // another file's declaration
+    return it == of.end() ? nullptr : &it->second;
+}
+
+// The code of assembly function `f`, taking its arguments as a call of type `fty` passes them.
+Func* Parser::asm_view(Func* f, usize code, Type* fty) {
+    Func* v = arena().make<Func>();
+    v->name = interner().intern(String(interner().name(f->name)) + ".asm." + std::to_string(prog_.funcs.size()));
+    v->ty = fty;
+    v->loc = f->loc;
+    for (Type* p : fty->params) {
+        v->params.push_back(new_var(0, p));
+        v->locals.push_back(v->params.back());
+    }
+    v->body = asm_defined_body(v, code);
+    prog_.funcs.push_back(v);
+    return v;
+}
+
 bool Parser::build_fp_wide() {
     if (fp_cast_fns_.empty() && fp_cast_from_.empty()) return false;
-    u64 in = fp_cast_fns_.size() * 31 + fp_cast_from_.size();
+    u64 in = (asm_no_params_.size() * 31 + fp_cast_fns_.size()) * 31 + fp_cast_from_.size();
     auto mix = [&](u64 v) { in = (in ^ v) * 0x100000001b3; };
     auto mix_fn = [&](Func* f) {
         mix(reinterpret_cast<uptr>(f)), mix(reinterpret_cast<uptr>(f->ty)), mix(f->ty->nx);
@@ -1744,7 +1766,7 @@ bool Parser::build_fp_wide() {
         bool data = (cf != fp_cast_fns_.end() && cf->second.contains(String()))
             || fp_vals_to_data_.contains(sig_key(visible_func_type(f)));
         if (data) fp_data_fns_.push_back(f);
-        shape = shape * 31 + func_ids_[f] * 16 + (f->ty->params.size() << 1 | data);
+        shape = (shape * 31 + func_ids_[f] * 16 + (f->ty->params.size() << 1 | data)) * 31 + (asm_code_of(f, asm_no_params_) != nullptr);
     }
     bool more = fns.size() != fp_wide_fns_.size();
     fp_wide_fns_ = std::move(fns);
@@ -1773,7 +1795,17 @@ bool Parser::build_fp_wide() {
                                 ? abi_value(var_ref(w->params[1 + (fl ? fp_wide_ints : 0) + k], loc), p)
                                 : cast(int_lit(0, int_type, loc), p));
             }
-            body->list().push_back(return_of(abi_result(call_func(f, a, loc), w->ty->base, loc), loc));
+            Func* callee = f;
+            if (const usize* code = asm_code_of(f, asm_no_params_)) { // declared f(void), it takes what it is given
+                Func*& view = asm_wide_views_[sse][f];
+                if (!view) {
+                    Vec<Type*> ps(w->ty->params.begin() + 1, w->ty->params.end());
+                    view = asm_view(f, *code, func(w->ty->base, ps, false));
+                }
+                callee = view;
+                for (usize i = 1; i < w->params.size(); ++i) a.push_back(var_ref(w->params[i], loc));
+            }
+            body->list().push_back(return_of(abi_result(call_func(callee, a, loc), w->ty->base, loc), loc));
         }
         sw->body = body;
         Stmt* outer = block_of({sw}, loc);
@@ -1945,9 +1977,13 @@ bool Parser::build_fn_dispatchers() {
         bool from_data = asm_code_addrs_ || loads_libraries() || fp_raw_.contains(sk);
         bool data_other = data_in && any_of(fp_data_fns_, [&](Func* f) { return vt_key(visible_func_type(f)) != sk; });
         usize to_wide = open ? !fp_wide_fns_.empty() : data_other ? 2 + fp_data_fns_.size() : 0;
+        to_wide += asm_variadic_.size() << 32;
         if (info.built_fns == fns.size() && info.built_cls == cls.size() && info.built_raw == from_data
             && info.built_wide == to_wide)
             continue;
+        auto scalar = [](const Type* t) { return t->kind <= TypeKind::Ptr || (t->kind == TypeKind::Ref && !t->copy_in); };
+        bool asm_arms = !asm_variadic_.empty() && !info.fty->variadic && !info.wrapper && !info.noproto
+            && scalar(info.fty->base) && std::ranges::all_of(info.fty->params, scalar);
         bool data_arms = data_other && !info.fty->variadic && !info.wrapper && fp_words(info.fty);
         Vec<Func*> ext;
         const Vec<Func*>* all = &fns;
@@ -1956,6 +1992,12 @@ bool Parser::build_fn_dispatchers() {
             for (Func* f : fp_data_fns_)
                 if (Type* vt = visible_func_type(f); vt_key(vt) != sk && vt->params.size() == info.fty->params.size())
                     ext.push_back(f);
+            all = &ext;
+        }
+        if (asm_arms) {
+            if (all != &ext) ext = fns;
+            for (Func* f : func_by_id_)
+                if (asm_code_of(f, asm_variadic_) && !contains(ext, f)) ext.push_back(f);
             all = &ext;
         }
         info.built_wide = to_wide;
@@ -2172,18 +2214,24 @@ bool Parser::build_fn_dispatchers() {
         };
         if (table) d->rare.own().fp_table.push_back({0, arm_of(nullptr)});
         for (Func* f : *all) {
+            i64 id = func_ids_[f];
+            if (const usize* code = asm_arms ? asm_code_of(f, asm_variadic_) : nullptr) {
+                Func*& view = info.asm_views[f]; // the same code, taking its arguments as this pointer type passes them
+                if (!view) view = asm_view(f, *code, info.fty);
+                f = view;
+            }
             if (table && (open || data_arms || cxx() || f->ty->params.size() - f->hidden == args_end - first)) {
                 Func* t = arm_of(f);
                 Expr* c = mk(ExprKind::Call, info.fty->base, loc);
                 c->fn = t;
                 for (Var* p : d->params) c->args().push_back(var_node(p, p->ty, loc));
-                add_case(func_ids_[f]);
+                add_case(id);
                 returned(body, c);
-                d->rare.own().fp_table.push_back({func_ids_[f], t});
+                d->rare.own().fp_table.push_back({id, t});
                 continue;
             }
             if (unknown(f) || other_type(f)) {
-                finish(fitted(f, make_args()), func_ids_[f]);
+                finish(fitted(f, make_args()), id);
                 continue;
             }
             if (!cxx() && !info.wrapper && !info.fty->variadic
@@ -2201,7 +2249,7 @@ bool Parser::build_fn_dispatchers() {
                             for (Type* b : vb->second) v = this_to(v, b);
                     c->args().push_back(v);
                 }
-                add_case(func_ids_[f]);
+                add_case(id);
                 Stmt* r = mk_stmt(StmtKind::Return, loc);
                 if (sret || f->ty->base->kind == TypeKind::Void) body->list().push_back(expr_stmt(c, loc));
                 else r->expr = c;
@@ -2209,7 +2257,7 @@ bool Parser::build_fn_dispatchers() {
                 continue;
             }
             Vec<Expr*> a = make_args();
-            finish(call_func(f, std::move(a), loc), func_ids_[f]);
+            finish(call_func(f, std::move(a), loc), id);
         }
         if (info.wrapper) {
             for (Type* c : cls) {

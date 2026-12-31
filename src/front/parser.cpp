@@ -91,6 +91,16 @@ Program Parser::run() {
             if (String um = String("__ftl_um_all").substr(0, 9);
                 Func* r = runtime_func(*from ? um.substr(0, 6) + from : String(to)))
                 if (!r->link && !r->user_def) r->link = rt(um + to);
+    // C++ code that declares printf itself: calls are built in, but a pointer to it and assembly need the function.
+    for (Func* f : prog_.funcs) {
+        StringView n = interner().name(f->name);
+        if (f->body || f->link || f->runtime || f->lazy || !f->ty->variadic || (n != "printf" && n != "scanf"))
+            continue;
+        if (any_of(prog_.funcs, [&](const Func* d) { return d->name == f->name && d->body; })) continue;
+        Func* r = runtime_func(n);
+        if (!r) r = runtime_func(n == "printf" ? HookId::rt_printf : HookId::rt_scanf);
+        if (r) f->link = r, use(r);
+    }
     if (!asm_files_.empty()) define_asm_functions();
     if (!vtmpl_pending_.empty()) define_pending_var_templates();
     for (Var* g : explicit_vtmpls_)
@@ -243,6 +253,9 @@ Program Parser::run() {
         list = std::move(order);
     }
     drain_lazy();
+    define_late_asm();
+    define_asm_calls_by_id();
+    reach_asm_variables();
     finish_gates();
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();

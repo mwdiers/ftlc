@@ -44,9 +44,10 @@ does not support gives one error (the few noted below throw at run time instead)
 - `_BitInt` is at most 128 bits.
 - No single object of 4 GiB or more (`malloc` has no limit).
 - In C++, `offsetof(S, a[n])` needs a constant `n`.
-- A function pointer holds a small number, not a code address. Assembly that calls through one, or puts one on a
-  new stack as a return address (hand-written fiber switches), crashes. Call the function by name from a
-  file-scope `asm` block (`call f`, `jmp f`); an `asm` statement inside a function cannot name it yet.
+- A function pointer holds a small number, not a code address. On x86-64 Linux and arm64, assembly can call and jump
+  through one, and gets the number when it takes a C function's address. One that it puts on a new stack as a return
+  address (hand-written fiber switches) crashes. C can call a function whose address assembly stored only if that
+  function is global and C declares it.
 - Machine code made at run time (a JIT) is callable through a cast pointer with up to 5 integer and 8
   floating-point arguments and a word-sized or `void` result, not variadic.
 - `musttail`: the call is a jump when all its arguments are passed in registers and nothing in the caller's frame can

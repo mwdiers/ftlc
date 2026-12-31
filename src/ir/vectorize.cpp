@@ -4117,11 +4117,17 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     a->imm = 0xD4 | (t == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0);
                     return a;
                 };
-                Inst* q = reds_[r].wide ? vsum
-                    : addq(un(un(vsum, Ty::V128, x86_vop_low128), Ty::V256, x86_vop_pmovx_ymm(false, 5)),
-                           un(un(vsum, Ty::V128, x86_vop_high128), Ty::V256, x86_vop_pmovx_ymm(false, 5)), Ty::V256);
-                if (q->ty == Ty::V256)
-                    q = addq(un(q, Ty::V128, x86_vop_low128), un(q, Ty::V128, x86_vop_high128), Ty::V128);
+                Inst* q = vsum; // one call per statement: C++ leaves the order of arguments open
+                if (!reds_[r].wide) {
+                    Inst* lo = un(un(vsum, Ty::V128, x86_vop_low128), Ty::V256, x86_vop_pmovx_ymm(false, 5));
+                    Inst* hi = un(un(vsum, Ty::V128, x86_vop_high128), Ty::V256, x86_vop_pmovx_ymm(false, 5));
+                    q = addq(lo, hi, Ty::V256);
+                }
+                if (q->ty == Ty::V256) {
+                    Inst* lo = un(q, Ty::V128, x86_vop_low128);
+                    Inst* hi = un(q, Ty::V128, x86_vop_high128);
+                    q = addq(lo, hi, Ty::V128);
+                }
                 q = addq(q, un(q, Ty::V128, 0x70 | vop_unary | vop_has_imm | i64{0x4E} << vop_imm_shift), Ty::V128);
                 Inst* e = mb.make(Op::VToInt, Ty::I64, {q});
                 e->imm = i64(VToIntKind::Low64);
@@ -6041,7 +6047,12 @@ class InterleaveVectorizer {
             join_exit(f_, c, m, {}, {});
             return;
         }
-        Inst* h = target_has_neon ? acc1 : op128(half(acc1, x86_vop_low128), half(acc1, x86_vop_high128));
+        Inst* h = acc1;
+        if constexpr (!target_has_neon) {
+            Inst* low = half(acc1, x86_vop_low128);
+            Inst* high = half(acc1, x86_vop_high128);
+            h = op128(low, high);
+        }
         for (i64 sh : {i64{0x4E}, i64{0xB1}})
             if (sh == 0x4E || lt_ == Ty::I32) h = op128(h, half(h, 0x70 | vop_unary | vop_has_imm | sh << vop_imm_shift));
         Inst* e = mb.make(Op::VToInt, lt_, {h});

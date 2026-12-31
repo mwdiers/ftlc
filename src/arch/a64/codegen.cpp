@@ -89,6 +89,8 @@ void mov_addr(A64Asm& a, Vec<DataFix>& fixes, u32 r, i32 index, bool is_string, 
 struct CallFix {
     u32 at;
     Function* target;
+    i64 addend = 0;
+    RelocKind kind = RelocKind::A64Call26;
 };
 struct FuncCode {
     A64Asm a;
@@ -109,6 +111,22 @@ u32 sf_of(Ty t) { return t == Ty::I32 || t == Ty::I16 || t == Ty::I8 ? 0 : 1; }
 u32 dbl_of(Ty t) { return t == Ty::F64 ? 1 : 0; }
 u32 log2_size(Ty t) { return u32(std::countr_zero(ty_size(t))); }
 i32 next_arg(bool fp, u32 (&n)[3]) { return n[fp] < 8 ? i32(n[fp]++) : -1 - i32(n[2]++); }
+
+// Where the arguments beyond the registers lie: 8 bytes each, or packed by size as Apple's C ABI has them. Elsewhere
+// only the bytes of the argument's own type are defined.
+struct StackArgs {
+    const Function& f;
+    u64 off = 0;
+    struct Slot { u32 log2 = 3; bool sign = false; i64 at = 0; };
+    Slot next(usize k) {
+        u32 b = f.platform_args() && k < f.arg_bytes.size() ? f.arg_bytes[k] : 8, n = b & 0x7F;
+        u32 room = target_os_macos ? n : 8;
+        off = (off + room - 1) & ~u64(room - 1);
+        Slot s{u32(std::countr_zero(n)), (b & 0x80) != 0, i64(off)};
+        off += room;
+        return s;
+    }
+};
 
 enum class LinkReg : u8 { Reserved, CallerSaved, Preserved };
 const RegisterFile& a64_register_file(LinkReg lr, bool fp_free) {
@@ -233,7 +251,29 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
     static bool calls(const Inst* i) {
-        return i->op == Op::Call || (i->op == Op::Syscall && !in_place_asm(i));
+        return i->op == Op::Call || (i->op == Op::Syscall && !in_place_asm(i) && asm_kind(i) != AsmOp::RegBlob);
+    }
+    // An asm statement in registers holds them at the odd position behind it: an operand that ends there may share its
+    // register with an output, a value that lives on may not, unless it is the input that the register has.
+    RegMask asm_mask(const Inst* i, bool all) const {
+        AsmRegs r = asm_regs(mod_.strings, i);
+        RegMask m = r.changed;
+        for (u32 k = 0; all && k < r.n_in; ++k) m |= RegMask{1} << r.in[k];
+        return m;
+    }
+    void compute_scratch_points() {
+        scratch_points_.clear();
+        alloc_scratch_.clear();
+        for (Inst* i : fixed_insts_) {
+            if (!is_asm(i, AsmOp::RegBlob)) continue;
+            AsmRegs r = asm_regs(mod_.strings, i);
+            i32 at = pos_[i->id] + 1;
+            scratch_points_.push_back({at, asm_mask(i, true)});
+            if (r.changed) alloc_scratch_.push_back({at, -1, r.changed, 0});
+            for (u32 k = 0; k < r.n_in; ++k)
+                if (RegMask m = RegMask{1} << r.in[k]; !(r.changed & m))
+                    alloc_scratch_.push_back({at, folded(i->ops[k]->id) ? -1 : i->ops[k]->id, m, m});
+        }
     }
     RegMask call_clobbers(const Inst* i) {
         if (!optimized_ || f_.calls_setjmp || i->op != Op::Call || !generated_before(f_, i->callee)) return rf_->caller_saved;
@@ -340,6 +380,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
         };
         if (i->op == Op::Ret)
             for (usize k = 0; k < i->ops.size() && k < 2; ++k) hint(i->ops[k], result_reg(i->ops[0], k ? i->ops[1] : nullptr));
+        if (is_asm(i, AsmOp::RegBlob))
+            for (usize k = 0; k < i->ops.size(); ++k) hint(i->ops[k], asm_regs(mod_.strings, i).in[k]);
         if (i->op == Op::Call) {
             u32 n[3] = {};
             for (Inst* o : i->ops)
@@ -541,6 +583,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
         weave_accesses();
         for (i32 l : loc_)
             if (l >= 0) used_mask_ |= RegMask{1} << l;
+        for (const Inst* i : fixed_insts_)
+            if (is_asm(i, AsmOp::RegBlob)) used_mask_ |= asm_mask(i, true) & rf_->all_mask;
         remat_.assign(usize(f_.next_id), 0);
         for (Inst* i : insts_of(f_))
             if (rematerializable(i) && skip_[i->id] == Fold::None && is_slot(loc_[i->id]))
@@ -615,10 +659,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         const Inst* r = v[--k];
         while (k > 0 && v[k - 1]->dead) --k;
         if (!k || v[k - 1] != c || !(r->ops.empty() || (r->ops.size() == 1 && r->ops[0] == c))) return false;
-        if (target_os_macos && c->callee && c->callee->undefined && c->ty == Ty::I32) return false;
+        if (c->callee && dirty_result(c)) return false;
         u32 n[3] = {};
         for (const Inst* o : c->ops) next_arg(in_v(o->ty), n);
-        return n[2] == 0 || (optimized_ && !target_os_macos && !needs_fp_ && n[2] <= stack_params_ && c->callee && !c->callee->undefined);
+        return n[2] == 0
+            || (optimized_ && !target_os_macos && !needs_fp_ && n[2] <= stack_params_ && c->callee && !c->callee->platform_args() && !f_.platform_args());
     }
     bool passes_on(const Inst* arg, i32 slot) const {
         return !uses_[arg->id].empty() && std::ranges::all_of(uses_[arg->id], [&](const Inst* c) {
@@ -675,6 +720,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (i->dead) return false;
                 if (i->op == Op::Call) return !tail_call(i);
                 if (i->op == Op::Phi) return false;
+                if (is_asm(i, AsmOp::RegBlob) && asm_mask(i, true) & rf_->all_mask & ~rf_->caller_saved) return true;
                 return (skip_[i->id] == Fold::None && (i->op == Op::Alloca || reads_frame(i)));
             });
             for (Block* s : b->succs) {
@@ -2185,6 +2231,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     fold_reader(i, Fold::Operand);
             }
         compute_positions();
+        compute_scratch_points();
         build_intervals(compute_live_out());
     }
 
@@ -2322,8 +2369,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (ret_too) a_.ins(ret());
     }
 
-    static i32 result_reg(const Inst* first, const Inst* second) {
+    i32 result_reg(const Inst* first, const Inst* second) const {
         if (!second) return in_v(first->ty) ? V : 0;
+        if (first->op == Op::Syscall) return asm_regs(mod_.strings, first).out[second->imm];
         bool same = in_v(first->ty) == in_v(second->ty);
         return (in_v(second->ty) ? V : 0) + (same ? 1 : 0);
     }
@@ -3714,7 +3762,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         bool tail = tail_call(i);
         Vec<PMove> moves;
         u32 n[3] = {};
-        for (Inst* o : i->ops) {
+        StackArgs stack{*i->callee};
+        for (usize k = 0; k < i->ops.size(); ++k) {
+            Inst* o = i->ops[k];
             bool fp = in_v(o->ty);
             i32 r = next_arg(fp, n);
             if (r >= 0) {
@@ -3722,14 +3772,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 continue;
             }
             if (tail && incoming_[-1 - r] == o) continue;
-            auto [base, off] = tail ? param_slot(-1 - r) : Pair<u32, i64>{SP, 8 * (-1 - r)};
             i32 l = loc_of(o);
-            if (l >= V) mem_access(3, 0, true, u32(l - V), base, off);
-            else mem_access(3, 0, false, R(o, S0), base, off);
+            StackArgs::Slot s = stack.next(k);
+            if (!target_os_macos) s.log2 = 3;
+            auto [base, off] = tail ? param_slot(-1 - r) : Pair<u32, i64>{SP, s.at};
+            if (l >= V) mem_access(s.log2, 0, true, u32(l - V), base, off);
+            else mem_access(s.log2, 0, false, R(o, S0), base, off);
         }
         parallel(moves);
         Inst* r = next_inst(i);
-        bool host_int = target_os_macos && i->callee->undefined && i->ty == Ty::I32;
+        bool host_int = dirty_result(i);
         if (tail) {
             epilogue(false);
             out_.calls.push_back({u32(a_.pos()), i->callee});
@@ -3749,6 +3801,26 @@ class FuncGen : public FuncAlloc<FuncGen> {
         restore_after_call(i);
     }
 
+    void bytes(StringView code) {
+        if (code.size() % 4) fatal("internal: a64: an asm statement in {} is not whole instructions", codegen_fn);
+        usize at = a_.code.size();
+        a_.code.resize(at + code.size() / 4);
+        if (!code.empty()) std::memcpy(a_.code.data() + at, code.data(), code.size());
+        block_start_ = a_.pos(); // what came before is not looked at again: these instructions are not decoded
+    }
+    void asm_in_registers(Inst* i) {
+        AsmRegs r = asm_regs(mod_.strings, i);
+        Vec<PMove> moves;
+        for (usize k = 0; k < i->ops.size(); ++k) moves.push_back({r.in[k], loc_of(i->ops[k]), i->ops[k]});
+        parallel(moves);
+        bytes(r.code);
+        lse_held_ = false;
+        moves.clear();
+        const Vec<Inst*>& v = i->block->insts;
+        for (usize k = at_ + 1; k < v.size() && v[k]->op == Op::CallHi && v[k]->ops[0] == i; ++k)
+            if (Inst* h = v[k]; !h->dead && live(h)) moves.push_back({loc_[h->id], r.out[h->imm], h});
+        parallel(moves);
+    }
     void clear_cache() {
         u32 ctr = S0, line = S1, p = S2;
         a_.ins(cmp_reg(1, 0, 1));
@@ -3896,6 +3968,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
 
     void asm_op(Inst* i) {
         AsmOp k = asm_kind(i);
+        if (k == AsmOp::RegBlob) return asm_in_registers(i);
         i64 arg = asm_arg(i);
         usize n = i->ops.size();
         Vec<PMove> moves;
@@ -3916,6 +3989,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         u32 size = arg == 1 ? 0 : arg == 2 ? 1 : arg == 4 ? 2 : 3;
         switch (k) {
             case AsmOp::Trap: a_.ins(brk0() | 1000u << 5); break;
+            case AsmOp::Blob: bytes(mod_.strings[arg]); break;
             case AsmOp::A64Word: a_.ins(u32(asm_arg(i))); break;
             case AsmOp::ClearCache: clear_cache(); break;
             case AsmOp::FrameAddr: a_.ins(mov_sp(X0, FP)); break;
@@ -4094,6 +4168,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Call: call(i); return;
             case Op::Syscall:
                 if (in_place_asm(i)) return in_place(i);
+                if (!calls(i)) return asm_op(i);
                 save_before_call(i);
                 asm_op(i);
                 return restore_after_call(i);
@@ -4108,7 +4183,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (wrap_ && framed_ && restore_at_[i->block->id]) epilogue(false);
                 leave_flags(i->block);
                 return jump(i->block, i->block->succs[0]);
-            case Op::CallHi: return;
+            case Op::CallHi:
+                if (const Inst* p = at_ ? i->block->insts[at_ - 1] : nullptr; i->ops[0]->op == Op::Syscall && p != i->ops[0]
+                    && !(p && p->op == Op::CallHi && p->ops[0] == i->ops[0]))
+                    fatal("internal: a64: an asm output away from its statement in {}", codegen_fn);
+                return;
             case Op::CondBr: return cond_branch(i);
             case Op::Switch: return jump_table(i);
             case Op::Ret:
@@ -4843,28 +4922,44 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
 
-    Pair<u32, i64> param_slot(i32 k) const { return {record_ ? FP : SP, i64(upper_ + (record_ ? 0 : lower_)) + 8 * k}; }
+    Pair<u32, i64> param_slot(i32 k) const { return param_at(8 * k); }
+    Pair<u32, i64> param_at(i64 at) const { return {record_ ? FP : SP, i64(upper_ + (record_ ? 0 : lower_)) + at}; }
+    // A 32-bit result from code that is not FTLC's: its upper half is undefined.
+    static bool dirty_result(const Inst* call) {
+        return call->ty == Ty::I32 && ((target_os_macos && call->callee->undefined) || call->callee->naked_asm);
+    }
+
     void entry_moves() {
         Vec<Inst*> args(f_.params.size(), nullptr);
         for (Inst* i : f_.blocks[0]->insts)
             if (i->op == Op::Arg && !i->dead && usize(i->imm) < args.size() && live(i)) args[i->imm] = i;
         Vec<PMove> moves;
-        Vec<Pair<Inst*, i32>> stack;
+        Vec<Pair<Inst*, StackArgs::Slot>> stack;
+        StackArgs layout{f_};
         incoming_.assign(stack_params_, nullptr);
         u32 n[3] = {};
         for (usize k = 0; k < f_.params.size(); ++k) {
             bool fp = in_v(f_.params[k]);
             i32 r = next_arg(fp, n);
+            StackArgs::Slot s;
+            if (r < 0) s = layout.next(k);
             if (!args[k]) continue;
+            // the C ABI leaves the upper half of a 32-bit argument undefined, FTLC's own calls clear it; except on
+            // macOS, a narrower argument is not extended either
+            if (r >= 0 && f_.asm_called && f_.params[k] == Ty::I32) {
+                u32 b = !target_os_macos && k < f_.arg_bytes.size() ? f_.arg_bytes[k] : 4;
+                if (b & 3) a_.ins((b & 0x80 ? 0x13000000 : 0x53000000) | (b & 1 ? 7 : 15) << 10 | u32(r) << 5 | u32(r));
+                else a_.ins(mov_reg(0, u32(r), u32(r)));
+            }
             if (r >= 0) moves.push_back({loc_[args[k]->id], fp ? V + r : r, args[k]});
-            else if (incoming_[-1 - r] = args[k]; !passes_on(args[k], -1 - r)) stack.push_back({args[k], -1 - r});
+            else if (incoming_[-1 - r] = args[k]; !passes_on(args[k], -1 - r)) stack.push_back({args[k], s});
         }
         parallel(moves);
-        for (auto [arg, k] : stack) {
+        for (auto [arg, s] : stack) {
             i32 l = loc_[arg->id];
             u32 r = l >= V ? u32(l - V) : l >= 0 ? u32(l) : S0;
-            auto [base, off] = param_slot(k);
-            mem_access(3, 1, l >= V, r, base, off);
+            auto [base, off] = param_at(s.at);
+            mem_access(s.log2, s.sign && l < V ? 3 : 1, l >= V, r, base, off);
             if (l < 0) mem_access(3, 0, false, S0, SP, slot_off(l));
         }
     }
@@ -5352,6 +5447,16 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool 
                 if (bytes.size() % 4) fatal("a64: the assembly in {} is not whole instructions", codegen_fn);
                 out.a.code.resize(bytes.size() / 4);
                 if (!bytes.empty()) std::memcpy(out.a.code.data(), bytes.data(), bytes.size());
+                if (m.asm_fixes)
+                    if (auto it = m.asm_fixes->find(f); it != m.asm_fixes->end())
+                        for (const AsmFix& x : it->second) {
+                            RelocKind page = x.kind == 'P' ? RelocKind::A64AdrPage21 : RelocKind::A64Lo12;
+                            if (x.fn && x.kind == 'j') out.calls.push_back({x.at, x.fn, x.addend});
+                            else if (x.fn && (x.kind == 'P' || x.kind == 'L')) out.calls.push_back({x.at, x.fn, x.addend, page});
+                            else if (x.global >= 0 && (x.kind == 'P' || x.kind == 'L'))
+                                out.data.push_back({x.at, x.global, x.addend, false, page});
+                            else fatal("internal: an arm64 asm reference of kind '%c'", x.kind);
+                        }
                 return;
             }
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -5567,6 +5672,8 @@ static RegMask written_regs(const FuncCode& c) {
 static RegMask clobbers(const IR::Function& f, const FuncCode& c) {
     if (f.undefined || f.calls_setjmp || f.naked_asm || c.a.code.empty() || f.name.find("setjmp") != String::npos)
         return all_clobbers;
+    for (const IR::Inst* i : IR::insts_of(f))
+        if (IR::is_asm(i, AsmOp::Blob) || IR::is_asm(i, AsmOp::RegBlob)) return all_clobbers;
     RegMask m = written_regs(c);
     for (const CallFix& k : c.calls) {
         if (k.target == &f) continue;
@@ -5619,7 +5726,7 @@ void Executable::write(const char* path) {
                                    d.is_string, index, d.addend});
         }
         for (const CallFix& c : calls)
-            link.relocs.push_back({u32(base + c.at), RelocKind::A64Call26, false, -1, 0, c.target});
+            link.relocs.push_back({u32(base + c.at), c.kind, false, -1, c.addend, c.target});
     };
     add(0, s_->entry.data, s_->entry.calls, nullptr);
     for (const Function* f : m.funcs)

@@ -908,7 +908,7 @@ class Inliner {
     void take_flags(const Function& g) {
         f_.calls_vec_alloc |= g.calls_vec_alloc, f_.stack_vectors |= g.stack_vectors;
         f_.may_div |= g.may_div;
-        f_.constant_p |= g.constant_p;
+        f_.constant_p |= g.constant_p, f_.has_call_hi |= g.has_call_hi;
     }
     static bool is_guard_safe(Op op) { return is_int_alu(op) || op == Op::Mul || op == Op::Select; }
 };
@@ -2969,6 +2969,10 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         work.push_back(g);
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
+    for (const Global& g : m.globals)
+        for (const Global::Reloc& r : g.relocs)
+            if (r.code)
+                if (auto it = pos.find(r.code); it != pos.end()) visit(m.funcs[it->second]);
     for (const auto& [address, f] : m.callbacks) visit(f);
   again:
     while (!work.empty()) {

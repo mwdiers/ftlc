@@ -9,4 +9,7 @@ Experimental: macOS 11 or later on Apple silicon (no Intel Macs, no iOS).
 - No `-S`, no linking with dylibs ([`dlopen`](../shared-libraries.md) opens them), no other compilers' objects.
 - Install: `curl -fsSL https://ftlc.sh | bash`; `ftlc upgrade` works too. `ftlc` is not notarized: if you downloaded
   it with a browser, `xattr -d com.apple.quarantine ftlc` (curl sets no quarantine attribute).
+- `.S` files and file-scope `asm` are assembled, SVE (as streaming mode has it), SME and SME2 included; `asm`
+  statements inside functions too. As in Apple's assembler, `;` starts a comment and `%%` separates statements. No
+  `<arm_neon.h>`.
 - `-g` writes the symbol table and the types, but no function or line information yet.

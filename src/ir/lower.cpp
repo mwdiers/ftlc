@@ -343,7 +343,7 @@ static void place_sections(LowerShared& sh, const Vec<Pair<Var*, u32>>& bounds) 
         obj.data.resize(obj.size, 0);
         obj.align = max(obj.align, al);
         obj.zero &= g.zero, obj.readonly &= g.readonly;
-        for (const Global::Reloc& r : g.relocs) obj.relocs.push_back({r.offset + at, r.string_index, r.global_index, r.addend});
+        for (const Global::Reloc& r : g.relocs) obj.relocs.push_back({r.offset + at, r.string_index, r.global_index, r.addend, r.code, r.relative, r.width});
         g.relocs.clear();
         moved[v->id] = {it->second, at};
         sh.section_at[v] = at;
@@ -388,6 +388,8 @@ class Lowerer {
             if (weak_undef(f)) std::fill_n(g->data().begin() + off, target_ptr_size, 0);
         Vec<Pair<Var*, u32>> bounds = prog.section_vars.empty() ? Vec<Pair<Var*, u32>>{} : section_bounds(prog);
         mod.globals.reserve(prog.globals.size());
+        struct CodeReloc { u32 global, reloc; Func* code; };
+        Vec<CodeReloc> code_relocs;
         for (Var* g : prog.globals) {
             Global& gl = mod.globals.emplace_back();
             gl.name = String(interner().name(g->name));
@@ -403,6 +405,11 @@ class Lowerer {
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->crelocs()) {
+                if (r.code) [[unlikely]] {
+                    code_relocs.push_back({u32(&gl - mod.globals.data()), u32(gl.relocs.size()), r.code});
+                    gl.relocs.push_back({r.offset, -1, -1, r.addend, nullptr, r.relative, r.width});
+                    continue;
+                }
                 if (r.target && r.target->weak_undef) [[unlikely]] {
                     u64 v = u64(r.addend);
                     std::memcpy(gl.data.data() + r.offset, &v, target_ptr_size);
@@ -444,6 +451,15 @@ class Lowerer {
             sh.helpers.store(nullptr, std::memory_order_relaxed);
             done = dynamic ? sh.created.size() : done + wave.size();
         }
+        for (const CodeReloc& r : code_relocs) {
+            Global& g = mod.globals[r.global];
+            if (r.code->lower_node) g.relocs[r.reloc].code = LowerShared::node_of(r.code).irf;
+        }
+        std::erase_if(code_relocs, [](const CodeReloc& r) { return r.code->lower_node; });
+        for (const CodeReloc& r : code_relocs) // the code is not in the program
+            std::erase_if(mod.globals[r.global].relocs, [](const Global::Reloc& x) {
+                return !x.code && x.string_index < 0 && x.global_index < 0;
+            });
         Vec<u8> seen(sh.node.size(), 0);
         Vec<u32> work;
         Vec<Pair<Func*, Func*>> undefined;
@@ -757,6 +773,12 @@ class Lowerer {
         irf->ret_ty = f->ty->base->is_aggregate() ? Ty::None : abi_ty(f->ty->base);
         irf->ret_bool = f->ty->base->kind == TypeKind::Bool;
         for (Type* p : f->ty->params) irf->params.push_back(abi_ty(p));
+        if constexpr (arch_info.arch == Arch::A64)
+            for (Type* p : f->ty->params) {
+                bool small = p->is_scalar() && (p->size == 1 || p->size == 2 || p->size == 4);
+                bool sign = small && p->size < 4 && p->is_integer() && !p->is_unsigned();
+                irf->arg_bytes.push_back(u8((small ? p->size : 8) | (sign ? 0x80 : 0)));
+            }
         if (f->body && f->ty->base->is_aggregate() && !f->ty->params.empty()
             && f->ty->params[0]->kind == TypeKind::Ptr) {
             irf->reg_ret = target_is_x64 && (f->attrs & FnAttr::Naked) ? sysv_ret_pieces(f->ty->base, irf->ret_pieces)
@@ -876,6 +898,7 @@ class Lowerer {
         return g;
     }
     Inst* var_addr(const Var* v) {
+        if (v->at_ptr) [[unlikely]] return load(v->at_ptr->ty, var_addr(v->at_ptr)); // in assembly's code
         return sh_.section_at.empty() ? global_addr(v->id) : section_addr(v);
     }
     [[gnu::noinline, gnu::cold]] Inst* section_addr(const Var* v) {
@@ -971,6 +994,44 @@ class Lowerer {
         Inst* c = emit(Op::Syscall, ty, ops);
         c->imm = asm_imm(k, i64(width));
         return c;
+    }
+    // Parser::asm_run_in_registers: values and pointers to values, then where the outputs go.
+    Inst* asm_in_registers(const Expr* e, Inst* c) {
+        usize n = usize(asm_imm_arg(e->ival) >> asm_blob_inputs_shift);
+        const String& blob = sh_.mod.strings[asm_imm_arg(e->ival) & 0x7FFFFFFF];
+        auto args = e->cargs();
+        auto type = [&](usize k) {
+            u32 size = args[k]->ty->base->size;
+            if (blob[2 + k] < 32) return size == 4 ? Ty::I32 : Ty::I64;
+            return size == 4 ? Ty::F32 : size == 8 ? Ty::F64 : Ty::V128;
+        };
+        Vec<Inst*> to;
+        for (usize k = 0; k < args.size(); ++k) {
+            Inst* v = value(args[k]);
+            if (k >= n) {
+                to.push_back(v);
+                continue;
+            }
+            if (args[k]->ty->is_ptr()) {
+                Ty mem = type(k);
+                v = emit(Op::Load, mem, {v});
+                v->mem = mem;
+                if (mem == Ty::I32) v = emit(Op::ZExt, Ty::I64, {v});
+            }
+            c->ops.push_back(v);
+        }
+        c->ty = Ty::None;
+        c->block = cur_;
+        cur_->insts.push_back(c);
+        for (usize k = 0; k < to.size(); ++k) {
+            Ty mem = type(n + k);
+            Inst* v = emit(Op::CallHi, mem == Ty::I32 ? Ty::I64 : mem, {c});
+            v->imm = i64(k);
+            f_->has_call_hi = true;
+            if (mem == Ty::I32) v = emit(Op::Trunc, Ty::I32, {v});
+            emit(Op::Store, Ty::None, {to[k], v})->mem = mem;
+        }
+        return iconst(0, Ty::I64);
     }
     u8 tbaa_of(const Expr* e, const Type* t) const {
         if (t->atomic || t->vol) return TbaaAny;
@@ -3353,10 +3414,13 @@ class Lowerer {
                             fixes.push_back({fn, r.addend, r.at, r.var ? r.var->id : -1, r.kind});
                         }
                         Guard lock(sh_.mu);
+                        for (const AsmFix& x : fixes)
+                            if (x.fn) x.fn->asm_called = true;
                         auto& all = sh_.mod.asm_fixes;
                         if (!all) all = std::make_unique<decltype(sh_.mod.asm_fixes)::element_type>();
                         (*all)[f_] = std::move(fixes);
                     }
+                if (asm_imm_kind(e->ival) == AsmOp::RegBlob) return asm_in_registers(e, c);
                 for (Expr* a : e->cargs()) c->ops.push_back(value(a));
                 c->block = cur_;
                 cur_->insts.push_back(c);

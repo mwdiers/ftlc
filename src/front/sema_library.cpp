@@ -6,6 +6,71 @@
 namespace Ftl {
 namespace {
 
+// The address of the argument that va_arg reads from `ap`, which it steps over, when assembly may have made the list
+// (rt/runtime/asm_args.c). Null when it cannot, or for a type that every list has in its next 8 bytes.
+Expr* Parser::asm_va_arg(Expr* ap, Type* t, i64 step, bool by_ptr, SrcLoc loc) {
+    constexpr bool x64 = target_is_x64;
+    if (!asm_variadic_abi || (!x64 && in_runtime()) || (asm_lists_known_ && !asm_lists_made_)) return nullptr;
+    auto long_double = [](const Type* p) { return is_ld(p) || (p->kind == TypeKind::Double && p->alt == 1); };
+    auto vector = [&](const Type* p) {
+        return p->size >= 8 && p->is_struct() && (is_intrinsic(p) || is_vec(const_cast<Type*>(p)));
+    };
+    i64 size = t->size, how = 0, align = t->align;
+    if (x64) {
+        int word[2] = {}; // of each 8 bytes: 1 in a general register, 2 in a vector register, 3 with the next 8 bytes
+        bool memory = size > 16 || size == 0;
+        auto classify = [&](auto&& self, const Type* p, u64 at) -> void {
+            if (memory) return;
+            if (long_double(p) || at % max(p->align, 1u)) memory = true;
+            else if (p->kind == TypeKind::Array)
+                for (u64 k = 0; k + p->base->size <= p->size && p->base->size; k += p->base->size) self(self, p->base, at + k);
+            else if (p->is_float() || is_sf(p) || vector(p)) {
+                int& w = word[at / 8];
+                w = p->size == 16 ? 3 : w == 1 ? 1 : 2;
+            } else if (p->is_struct() && p->sd && !is_i128(const_cast<Type*>(p))) {
+                for (const BaseSpec& b : p->sd->bases) self(self, b.ty, at + b.offset);
+                for (const Field& f : p->sd->fields)
+                    if (f.bit_width) word[(8 * (at + f.offset) + f.bit_offset) / 64] = 1;
+                    else self(self, f.ty, at + f.offset);
+            } else
+                for (u64 k = at / 8; k < (at + p->size + 7) / 8; ++k) word[k] = 1;
+        };
+        classify(classify, t, 0);
+        if (t->is_float() && !long_double(t)) size = 8;
+        how = !memory ? word[0] | word[1] << 2 : long_double(t) && !is_ld(t) ? 16 : 0;
+        if (long_double(t)) size = align = 16;
+        else if (!memory && !how) size = 0; // an empty structure
+    } else {
+        const Type* elem = nullptr; // of a type that consists of up to 4 floating-point numbers or vectors
+        auto uniform = [&](auto&& self, const Type* p) -> bool {
+            while (p->kind == TypeKind::Array) p = p->base;
+            if (p->is_float() || is_sf(p) || (vector(p) && p->size <= 16)) {
+                if (!elem) elem = p;
+                return elem->size == p->size && vector(elem) == vector(p);
+            }
+            return p->is_struct() && p->sd && !(p->sd->fields.empty() && p->sd->bases.empty()) && !is_i128(const_cast<Type*>(p))
+                && std::ranges::all_of(p->sd->bases, [&](const BaseSpec& b) { return self(self, b.ty); })
+                && std::ranges::all_of(p->sd->fields, [&](const Field& f) { return !f.bit_width && self(self, f.ty); });
+        };
+        if (t->is_float()) size = long_double(t) ? 16 : 8, how = size == 16 ? -1 : 1;
+        else if (uniform(uniform, t) && size <= 4 * i64(elem->size)) how = size / i64(elem->size);
+        else if (!t->is_struct() && !t->is_class()) return nullptr;
+        align = how < 0 ? 1 : how > 0 && !t->is_float() ? elem->size == 16 : align >= 16; // whether 16
+    }
+    Expr* pre = nullptr;
+    Expr* list = bind_once(ap, pre, loc);
+    Var* old = new_temp(ptr(char_type), loc);
+    Var* at = new_temp(ptr(char_type), loc);
+    auto num = [&](i64 v) { return int_lit(v, int_type, loc); };
+    if (!asm_lists_known_) wr_gate_.push_back(asm_lists());
+    pre = comma(pre, assign(var_ref(old, loc), cast(list, ptr(char_type))));
+    pre = comma(pre, assign(var_ref(at, loc), rt_call("__ftl_asm_arg",
+        {var_ref(old, loc), num(size), num(how), num(align), num(by_ptr)}, loc)));
+    pre = comma(pre, assign(list, cast(rt_call("__ftl_asm_next", {var_ref(old, loc), int_lit(step, long_type, loc)}, loc), list->ty)));
+    if (!asm_lists_known_) wr_gate_.pop_back();
+    return comma(pre, var_ref(at, loc));
+}
+
 const Entry* Parser::hook_entry(HookId h) {
     if (!hook(h)) return nullptr;
     if (pending(hook(h))) declare_pending(hook(h), 2);
@@ -3847,6 +3912,10 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         wr_seen_ = v->var;
         return int_lit(1, int_type, loc);
     }
+    if (nullary("__builtin_ftl_asm_lists")) {
+        wr_seen_ = asm_lists();
+        return int_lit(1, int_type, loc);
+    }
     if (nullary("__builtin_ftl_threads_used")) {
         thr_used_seen_ = true;
         return int_lit(1, int_type, loc);
@@ -3899,8 +3968,18 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         bool two = (is_sf(t) && t->size == 16) || is_i128(t);
         i64 step = two ? 16 : 8;
         if (!cxx() && t->is_struct() && t->size > 8) step = (t->size + 7) / 8 * 8;
+        bool by_ptr = cxx() && t->is_class() && !(t->is_struct() && t->size <= 8) && !two;
+        usize had = fn_ ? fn_->locals.size() : 0;
+        Expr* found = asm_va_arg(ap, t, step, by_ptr, loc);
+        usize temps = fn_ ? fn_->locals.size() - had : 0;
         Expr* bumped = compound_assign(ExprKind::Add, ap, int_lit(step, long_type), loc);
         Expr* p = binary(ExprKind::Sub, bumped, int_lit(step, long_type), loc);
+        if (found) { // finish_gates keeps one of them
+            if (by_ptr) p = deref(cast(p, ptr(ptr(char_type))), loc);
+            p = select(ptr(char_type), int_lit(1, int_type, loc), found, cast(p, ptr(char_type)), loc);
+            if (!asm_lists_known_) asm_va_args_.push_back({p, fn_, temps ? fn_->locals[had] : nullptr, temps});
+            if (by_ptr) return deref(cast(p, ptr(t)), loc);
+        }
         if (t->is_float() && t->size == 4) return cast(pun(deref(cast(p, ptr(double_type)), loc)), t);
         if (two) {
             Var* tmp = new_temp(t, loc);
