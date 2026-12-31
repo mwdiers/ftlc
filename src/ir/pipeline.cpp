@@ -587,6 +587,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             split_branch_conjunctions(f, uses);
         }
         if (thread_decided_branches(f, true)) simplify_cfg(f);
+        if (GATED(loops, retire_narrow_counters(f, true))) eliminate_dead_code(f);
         sink_increments(f);
         if (floats) floats = has_floats(f);
         if (GATED(floats, narrow_floats(f))) eliminate_dead_code(f);
