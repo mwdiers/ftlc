@@ -17,7 +17,7 @@ struct LpCand {
     LpAddr at;
     Ty ty;
     u8 tbaa;
-    bool ok = true;
+    bool ok = true, stored = false;
     Vec<Inst*> loads{};
 };
 
@@ -275,7 +275,7 @@ bool promote_loop_loads(Function& f, bool reuse_only) {
         if (size > forward_limit) continue;
         sort(body, [](Block* a, Block* b) { return a->rpo < b->rpo; });
         changed |= forward_carried_store(f, h, pre, latches, body, repl, inside, outside_def);
-        if (size > limit) continue;
+        const bool large = size > limit;
         Vec<Block*> exiting = exiting_blocks(body, inside);
         bool inner_loop = false;
         for (Block* x : body)
@@ -308,7 +308,7 @@ bool promote_loop_loads(Function& f, bool reuse_only) {
                 if (outside_def(a)) c->addr = a;
                 c->loads.push_back(i);
             }
-        if (cands.empty() || (!any_store && !any_clobber) || hot_clobber || (any_clobber && inner_loop)) continue;
+        if (cands.empty() || (!any_store && !any_clobber) || hot_clobber || (any_clobber && (inner_loop || large))) continue;
         for (Block* x : body)
             for (Inst* s : x->insts) {
                 if (s->op != Op::Store) continue;
@@ -319,6 +319,7 @@ bool promote_loop_loads(Function& f, bool reuse_only) {
                     u32 cw = lp_width(c.ty);
                     if (at.base == c.at.base && at.off == c.at.off) {
                         if (s->mem != c.ty || s->ops[1]->ty != c.ty) c.ok = false;
+                        c.stored = true;
                         continue;
                     }
                     if (at.base == c.at.base && sw && (at.off + i64(sw) <= c.at.off
@@ -329,8 +330,9 @@ bool promote_loop_loads(Function& f, bool reuse_only) {
                 }
             }
         stops.clear();
+        // In a large loop a register is worth it only where a load would wait for the store before it.
         for (LpCand& c : cands)
-            c.ok = c.ok
+            c.ok = c.ok && (c.stored || !large)
                 && any_of(c.loads, [&](const Inst* l) { return runs_first(l, h, body, latches, exiting, stops); });
         usize promoted = 0;
         for (LpCand& c : cands) {
