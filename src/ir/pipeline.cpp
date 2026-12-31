@@ -550,6 +550,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             if (drop_implied_tests(f)) simplify_cfg(f), eliminate_dead_code(f);
         }
         GATED(loops, reassociate_loop_chains(f));
+        subtract_late_values_last(f);
         reassociate_by_height(f);
         if (target_has_vec128_int && slp_vectorize(m, f)) {
             local_value_numbering(m, f);
