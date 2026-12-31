@@ -282,7 +282,7 @@ struct Unswitcher {
                 Block* c = bmaps[j][b->id];
                 copy_of[c] = j;
                 c->cold = b->cold, c->hint_cold = b->hint_cold, c->in_handler = b->in_handler;
-                c->vector_loop = b->vector_loop, c->few_left = b->few_left;
+                c->vector_loop = b->vector_loop, c->few_left = b->few_left, c->short_tail = b->short_tail;
                 if (b->count) c->count = max<u64>(to_count(f64(b->count) * part[j]), 1);
                 for (Block* s : b->succs) {
                     if (inside(s)) continue;
