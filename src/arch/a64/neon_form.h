@@ -164,7 +164,7 @@ struct NeonForm {
     NeonForm f = neon_form(enc);
     u32 opc = f.word >> 11 & 31;
     return f.kind == NeonForm::Bin && (f.word & 0xDF200400u) == 0x4E200400u
-        && (opc == neon_gt || opc == neon_ge || opc == 28 || (opc == neon_eq && f.word >> 29 & 1));
+        && (opc == neon_gt || opc == neon_ge || opc == neon_fcompare || (opc == neon_eq && f.word >> 29 & 1));
 }
 
 }
