@@ -98,6 +98,7 @@
 #include "ir/extend.cpp"
 #include "ir/reassoc.cpp"
 #include "ir/unswitch.cpp"
+#include "ir/loopstates.cpp"
 #include "ir/profile.cpp"
 #if FTL_STRUCTURE
 #include "backend/flowgraph.cpp"
