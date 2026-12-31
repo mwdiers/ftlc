@@ -98,6 +98,39 @@ String Parser::wrap_key(Type* fty) {
     return sig_key(fty) + (fty->fn_const ? " const" : "") + (fty->mref == 2 ? "&&" : "") + (fty->nx ? " noexcept" : "");
 }
 
+// The smallest free number. On arm64, its low bits also differ from those of all others with the same type, so that a
+// call can use them as the index of a table (see table_lookup). The place of index 0 is for pointers that are not in it.
+i64 Parser::new_func_id(const String& key) {
+    i64 end = first_func_id + i64(func_at_id_.size());
+    if constexpr (arch_info.arch != Arch::A64) return end;
+    if (end % 16 == 0) ++end;
+    IdBits& s = id_bits_[key];
+    if (s.ids.size() * 4 >= s.used.size()) {
+        s.used.assign(max(usize{16}, s.used.size() * 2), false);
+        for (i64 id : s.ids) s.used[usize(id) % s.used.size()] = true;
+    }
+    auto fits = [&](i64 id) { return !s.used[usize(id) % s.used.size()]; };
+    auto take = [&](i64 id) {
+        s.used[usize(id) % s.used.size()] = true;
+        s.ids.push_back(id);
+        return id;
+    };
+    constexpr usize tries = 64;
+    constexpr i64 plenty = 0x8000; // a number has to stay below 0x10000
+    for (usize k = 0; k < free_ids_.size() && k < tries; ++k)
+        if (i64 id = free_ids_[k]; fits(id) || end >= plenty) {
+            free_ids_.erase(free_ids_.begin() + isize(k));
+            return take(id);
+        }
+    i64 id = end;
+    if (end < plenty)
+        while (id < end + i64(tries) && (id % 16 == 0 || !fits(id))) ++id;
+    if (id % 16 == 0 || !fits(id)) id = end;
+    for (i64 k = end; k < id; ++k)
+        if (k % 16) free_ids_.push_back(k);
+    return take(id);
+}
+
 i64 Parser::func_id(Func* f, Type* sig) {
     f = same_entity(f);
     if (!unevaluated()) f->address_used = true;
@@ -111,9 +144,13 @@ i64 Parser::func_id(Func* f, Type* sig) {
         if (auto it = c_view_first_.find(f); it != c_view_first_.end()) f = it->second;
     i64& id = func_ids_[f];
     if (!id) {
-        id = first_func_id + i64(func_by_id_.size());
+        String key = sig_key(view != f ? visible_func_type(f) : sig);
+        id = new_func_id(key);
         func_by_id_.push_back(f);
-        addr_taken_[sig_key(view != f ? visible_func_type(f) : sig)].push_back(f);
+        usize at = usize(id - first_func_id);
+        if (at >= func_at_id_.size()) func_at_id_.resize(at + 1);
+        func_at_id_[at] = f;
+        addr_taken_[key].push_back(f);
     }
     i64 r = id;
     if (view != f && func_ids_.try_emplace(view, r).second) addr_taken_[sig_key(sig)].push_back(view);
@@ -2049,11 +2086,12 @@ bool Parser::build_fn_dispatchers() {
                 raw &= word(p);
                 ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
             }
+            constexpr bool a64 = arch_info.arch == Arch::A64;
+            bool in_regs = raw && ints <= (a64 ? 7 : 5) && floats <= 8;
             if (raw && from_data) raw_fn = foreign_call(info.fty);
-            raw &= ints <= 5 && floats <= 8;
             i64 span = 0;
             for (Func* f : *all) span = max(span, func_ids_[f]);
-            table = raw && !info.wrapper && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
+            table = in_regs && !info.wrapper && all->size() >= fp_table_min && (a64 || usize(span) <= 32 * all->size() + 256);
         }
         d->rare.own().fp_table.clear();
         auto unknown = [](const Func* f) { return !f->body && f->ty->noproto; };

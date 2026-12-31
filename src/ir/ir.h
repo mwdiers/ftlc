@@ -532,6 +532,7 @@ struct Function {
     bool never_entered = false;
     bool weak_inline : 1 = false;
     bool no_popcnt : 1 = false;
+    u8 fnptr_bits : 6 = 0; // the low bits that tell the numbers in fnptr_table apart, if few do and are never all zero
     bool exc_entry_clear = false;
     bool keeps_exc_flag = false;
     bool exc_always = false;

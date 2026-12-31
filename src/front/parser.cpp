@@ -269,9 +269,9 @@ Program Parser::run() {
     prog_.vec_grow[0] = hook(HookId::rt_vec_reserve);
     prog_.vec_grow[1] = hook(HookId::rt_vec_grow);
     if (view_on_) prog_.view = build_view();
-    prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
+    prog_.fn_ids = first_func_id + i64(func_at_id_.size()) - 1;
     prog_.first_fn_id = first_func_id;
-    prog_.fn_by_id = func_by_id_;
+    prog_.fn_by_id = func_at_id_;
     return std::move(prog_);
 }
 

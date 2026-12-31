@@ -94,6 +94,9 @@ struct FuncCode {
     A64Asm a;
     Vec<DataFix> data;
     Vec<CallFix> calls;
+    Vec<CallFix> table; // words that hold a function's distance from the table's start
+    u32 table_at = 0;
+    Vec<CallFix> lookups; // places that get the address of a dispatcher's table
     Vec<Pair<u32, u32>> code_words;
     RegMask clobbers = 0;
     bool tables = false;
@@ -104,6 +107,16 @@ bool generated_before(const Function& f, const Function* g) {
 }
 
 bool is_fp(Ty t) { return t == Ty::F64 || t == Ty::F32; }
+
+u32 table_index(u32 id, u32 bits) { return 0x92400000u | (bits - 1) << 10 | id << 5 | S2; } // and x17, id, #mask
+// With the table in x16 and the index in x17, sets x16 to the function: each entry has a number and the distance of its
+// function from the table. For a number that is not there, it is the table itself, which starts with a jump.
+void table_lookup(A64Asm& a, u32 id) {
+    a.ins(0xF8607800u | S2 << 16 | S1 << 5 | S2);             // ldr  x17, [x16, x17, lsl #3]
+    a.ins(0xEB20401Fu | S2 << 16 | id << 5);                  // cmp  id, w17, uxtw
+    a.ins(0x9A800000u | 31 << 16 | EQ << 12 | S2 << 5 | S2);  // csel x17, x17, xzr, eq
+    a.ins(0x8B800000u | S2 << 16 | 32 << 10 | S1 << 5 | S1);  // add  x16, x16, x17, asr #32
+}
 bool in_v(Ty t) { return is_fp(t) || is_vec_ty(t); }
 u32 sf_of(Ty t) { return t == Ty::I32 || t == Ty::I16 || t == Ty::I8 ? 0 : 1; }
 u32 dbl_of(Ty t) { return t == Ty::F64 ? 1 : 0; }
@@ -135,6 +148,14 @@ const RegisterFile& a64_register_file(LinkReg lr, bool fp_free) {
         {make(LinkReg::Reserved, false), make(LinkReg::CallerSaved, false), make(LinkReg::Preserved, false)},
         {make(LinkReg::Reserved, true), make(LinkReg::CallerSaved, true), make(LinkReg::Preserved, true)}};
     return files[fp_free][u8(lr)];
+}
+
+// The register in which a dispatcher gets the pointer.
+i32 pointer_register(const Function* f) {
+    u32 n[3] = {};
+    i32 id = -1;
+    for (i32 k = 0; k <= f->dispatch_arg; ++k) id = next_arg(is_fp(f->params[k]), n);
+    return id;
 }
 
 enum class Fold : u8 { None, Remat, Fused, Address, Index, Operand, Page, Low };
@@ -3708,6 +3729,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
 
+    // In a loop, a call through a pointer finds the function itself and does not go through the dispatcher.
+    bool look_up(const Inst* i) {
+        if (!optimized_ || i->block->loop_depth == 0 || !i->callee->fnptr_bits) return false;
+        i32 id = pointer_register(i->callee);
+        if (id < 0) return false;
+        out_.lookups.push_back({u32(a_.pos()), i->callee});
+        a_.ins(adr(S1, 0));
+        a_.ins(add_imm(1, S1, S1, 0));
+        a_.ins(table_index(u32(id), i->callee->fnptr_bits));
+        table_lookup(a_, u32(id));
+        return true;
+    }
     void call(Inst* i) {
         if (!i->callee) fatal("internal: a64: call without a callee in {}", codegen_fn);
         save_before_call(i);
@@ -3732,13 +3765,21 @@ class FuncGen : public FuncAlloc<FuncGen> {
         bool host_int = target_os_macos && i->callee->undefined && i->ty == Ty::I32;
         if (tail) {
             epilogue(false);
-            out_.calls.push_back({u32(a_.pos()), i->callee});
-            a_.ins(b(0));
+            if (look_up(i)) {
+                a_.ins(br(S1));
+            } else {
+                out_.calls.push_back({u32(a_.pos()), i->callee});
+                a_.ins(b(0));
+            }
             tail_ret_ = r;
             return;
         }
-        out_.calls.push_back({u32(a_.pos()), i->callee});
-        a_.ins(bl(0));
+        if (look_up(i)) {
+            a_.ins(blr(S1));
+        } else {
+            out_.calls.push_back({u32(a_.pos()), i->callee});
+            a_.ins(bl(0));
+        }
         if (host_int) a_.ins(mov_reg(0, X0, X0));
         Inst* hi = next_inst(i);
         if (!hi || hi->op != Op::CallHi || hi->ops[0] != i || !live(hi)) hi = nullptr;
@@ -5340,11 +5381,105 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
     return false;
 }
 
+// Jumps to the function that a pointer stands for, with the arguments as they came: through a table indexed by the low
+// bits of the pointer's number, which differ within a type (see new_func_id). Where they do not, because a pointer takes
+// functions of several types, the index is the number itself or, if that table would be large and mostly empty, a hash
+// of it that has no collisions.
+bool emit_dispatcher(const Function* f, FuncCode& out) {
+    const auto& all = f->fnptr_table;
+    if (all.empty()) return false;
+    Vec<u32> ids;
+    for (u32 k = 1; k < all.size(); ++k)
+        if (all[k] != all[0]) ids.push_back(k);
+    i32 id = pointer_register(f);
+    if (id < 0 || ids.empty()) return false;
+    A64Asm& a = out.a;
+    if (f->fnptr_bits) {
+        a.ins(table_index(u32(id), f->fnptr_bits));
+        a.ins(adr(S1, 28));
+        table_lookup(a, u32(id));
+        a.ins(br(S1));
+        a.ins(nop());
+        out.table_at = u32(a.pos());
+        out.calls.push_back({u32(a.pos()), all[0]});
+        a.ins(b(0));
+        a.ins(0);
+        Vec<u32> slots(usize{1} << f->fnptr_bits, 0);
+        for (u32 k : ids) slots[k & (slots.size() - 1)] = k;
+        for (usize s = 1; s < slots.size(); ++s) {
+            a.ins(slots[s] ? slots[s] : ~0u);
+            if (slots[s]) out.table.push_back({u32(a.pos()), all[slots[s]]});
+            a.ins(0);
+        }
+        return true;
+    }
+    u32 lo = ids[0], span = ids.back() - lo + 1, bits = 0, factor = 0;
+    if (span > 256) {
+        Vec<u32> seen;
+        for (bits = u32(std::bit_width(ids.size() - 1)); !factor && (usize{16} << bits) < usize{4} * span; ++bits) {
+            seen.assign(usize{1} << bits, 0);
+            u32 x = 0x9E3779B1u;
+            for (u32 t = 1; t <= 256 && !factor; ++t, x = x * 0x2C9277B5u + 0xAC564B05u) {
+                factor = x | 1;
+                for (u32 k : ids)
+                    if (exchange(seen[(k * factor) >> (32 - bits)], t) == t) {
+                        factor = 0;
+                        break;
+                    }
+            }
+        }
+        if (factor) --bits;
+    }
+    usize to_table, to_other;
+    if (factor) {
+        a.mov_imm(0, S1, factor);
+        a.ins(mul(0, S2, u32(id), S1));
+        a.ins(lsr_imm(0, S2, S2, 32 - bits));
+        to_table = a.pos();
+        a.ins(adr(S1, 0));
+        a.ins(add_reg(1, S2, S1, S2, 0, 3));
+        a.ins(0x69400000u | S2 << 10 | S2 << 5 | S0); // ldpsw x15, x17, [x17]
+        a.ins(cmp_reg(1, S0, u32(id)));
+        to_other = a.pos();
+        a.ins(b_cond(NE, 0));
+    } else {
+        u32 at = u32(id);
+        if (lo < 4096) a.ins(sub_imm(1, S2, at, lo)), at = S2;
+        else a.mov_imm(1, S2, lo), a.ins(sub_reg(1, S2, at, S2)), at = S2;
+        if (span < 4096) a.ins(cmp_imm(1, at, span));
+        else a.mov_imm(1, S1, span), a.ins(cmp_reg(1, at, S1));
+        to_other = a.pos();
+        a.ins(b_cond(HS, 0));
+        to_table = a.pos();
+        a.ins(adr(S1, 0));
+        a.ins(ldst_reg(2, 2, false, S2, S1, at, true));
+    }
+    a.ins(add_reg(1, S1, S1, S2));
+    a.ins(br(S1));
+    a.set(to_other, b_cond(factor ? NE : HS, i64(a.pos()) - i64(to_other)));
+    out.calls.push_back({u32(a.pos()), all[0]});
+    a.ins(b(0));
+    out.table_at = u32(a.pos());
+    a.set(to_table, adr(S1, i64(a.pos()) - i64(to_table)));
+    if (factor) {
+        Vec<u32> slots(usize{1} << bits, 0);
+        for (u32 k : ids) slots[(k * factor) >> (32 - bits)] = k;
+        for (u32 k : slots) {
+            a.ins(k ? k : ~0u);
+            out.table.push_back({u32(a.pos()), all[k]});
+            a.ins(0);
+        }
+    } else {
+        for (u32 k = 0; k < span; ++k) out.table.push_back({u32(a.pos()), all[lo + k]}), a.ins(0);
+    }
+    return true;
+}
+
 void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool keep_fp) {
     codegen_fn = f->name.c_str();
     if (auto at = text_after.find(f); at != text_after.end()) code_after = at->second;
     else code_after = adr_reach;
-    if (emit_handwritten(f, m, out)) return;
+    if (emit_handwritten(f, m, out) || emit_dispatcher(f, out)) return;
     if (f->naked_asm)
         for (const Inst* i : insts_of(*f))
             if (is_asm(i, AsmOp::NakedBlob)) {
@@ -5506,6 +5641,8 @@ bool Executable::memo(IR::Function&, int) { return false; }
 
 static constexpr RegMask all_clobbers = ~RegMask{0};
 static RegMask written_regs(const FuncCode& c) {
+    // A call through a pointer can reach any function, and a tail call jumps like a switch does.
+    if (!c.table.empty() || !c.lookups.empty()) return all_clobbers;
     RegMask m = RegMask{7} << 16 | RegMask{1} << LR;
     auto x = [&](u32 r) { m |= r < 31 ? RegMask{1} << r : 0; };
     auto v = [&](u32 r) { m |= RegMask{1} << (V + r); };
@@ -5612,6 +5749,24 @@ void Executable::write(const char* path) {
     link.symbols = opts_.symbols;
     link.pie = opts_.pie;
     Vec<u32> text = std::move(s_->entry.a.code);
+    // An arm of a dispatcher that only jumps on is not needed: whoever wants it gets the function behind it.
+    auto behind = [](const Function* f) -> Function* {
+        const auto* fc = static_cast<const FuncCode*>(f->code);
+        if (!f->fnptr_thunk || !fc || fc->a.code.size() != 1 || fc->calls.size() != 1 || fc->calls[0].target == f) return nullptr;
+        const auto* to = static_cast<const FuncCode*>(fc->calls[0].target->code);
+        return to && !to->a.code.empty() ? fc->calls[0].target : nullptr;
+    };
+    Vec<Pair<Function*, Function*>> skipped;
+    for (Function* f : m.funcs)
+        if (Function* g = behind(f); g && !behind(g)) skipped.push_back({f, g});
+    for (auto& [f, g] : skipped) static_cast<FuncCode*>(f->code)->a.code.clear();
+    struct Table {
+        usize at;
+        Vec<CallFix> entries;
+    };
+    Vec<Table> tables;
+    UnorderedMap<const Function*, usize> table_of;
+    Vec<CallFix> lookups;
     auto add = [&](usize base, const Vec<DataFix>& data, const Vec<CallFix>& calls, const IR::Function* f) {
         for (const DataFix& d : data) {
             i32 index = d.index < 0 && !d.is_string ? f->local_const_globals[-1 - d.index] : d.index;
@@ -5641,6 +5796,35 @@ void Executable::write(const char* path) {
         add(base, fc.data, fc.calls, m.funcs[k]);
         for (auto [at, to] : fc.code_words)
             link.relocs.push_back({u32(base + at), RelocKind::Abs32Code, false, -1, i64(base + to)});
+        if (!fc.table.empty()) {
+            for (CallFix& c : fc.table) c.at += u32(base);
+            tables.push_back({base + fc.table_at, std::move(fc.table)});
+            table_of[m.funcs[k]] = tables.back().at;
+        }
+        for (CallFix& c : fc.lookups) lookups.push_back({c.at + u32(base), c.target});
+    }
+    for (auto& [f, g] : skipped) f->text_pos = g->text_pos;
+    for (const Table& t : tables)
+        for (const CallFix& c : t.entries) {
+            i64 off = c.target->text_pos - i64(t.at);
+            if (c.target->text_pos < 0 || off != i32(off)) fatal("internal: a64: no address for '{}'", c.target->name);
+            text[c.at / 4] = u32(off);
+        }
+    for (const CallFix& c : lookups) {
+        auto put = [&](usize at, u32 w) { text[at / 4] = w; };
+        auto t = table_of.find(c.target);
+        i64 off = t == table_of.end() ? INT32_MAX : i64(t->second) - i64(c.at), far = 0;
+        if (off != i64(i32(off << 11) >> 11)) far = off >> 12, off &= 4095;
+        if (far > -4096 && far < 4096) {
+            put(c.at, adr(S1, off));
+            if (far) put(c.at + 4, far < 0 ? sub_imm(1, S1, S1, u32(-far), 1) : add_imm(1, S1, S1, u32(far), 1));
+            else put(c.at + 4, nop());
+        } else { // the table is too far away: through the dispatcher
+            i64 to = c.target->text_pos - i64(c.at);
+            bool call = text[c.at / 4 + 7] >> 16 == 0xD63F;
+            put(c.at, call ? bl(to) : b(to));
+            if (call) put(c.at + 4, b(28));
+        }
     }
     for (const auto& [address, f] : m.callbacks) {
         address->text_pos = i64(text.size() * 4);
