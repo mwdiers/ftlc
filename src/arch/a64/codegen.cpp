@@ -382,7 +382,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (Inst* m = i->ops[arm_form(i->imm) == ArmForm::Tied ? 2 : 1]; !folded(m->id) && in_v(m->ty))
                     intervals_[m->id].allowed &= (RegMask{1} << (V + 16)) - 1;
         }
-        if (i->op == Op::VMem && !is_prefetch(i)) {
+        if (i->op == Op::VMem && !is_prefetch(i) && i->imm & vop_arm) {
             bool store = arm_form(i->imm) == ArmForm::Tied;
             u32 cnt = arm_count(i->imm);
             if (store) {
@@ -574,7 +574,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (!b->loop_depth || any_of(b->insts, [&](const Inst* i) { return t_calls(i); })) continue;
             for (usize k = 0; k < b->insts.size(); ++k) {
                 Inst* i = b->insts[k];
-                if (i->dead || i->op != Op::VMem) continue;
+                if (i->dead || i->op != Op::VMem || i->imm & vop_arm) continue;
                 usize n = usize(i->imm >> 8 & 7);
                 Vec<const Inst*> row;
                 if (i->ops.size() > 2) {
@@ -1185,7 +1185,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         };
         for (Block* b : body)
             for (Inst* u : b->insts) {
-                if (u->dead || (u->op != Op::Load && u->op != Op::Store && u->op != Op::VMem) || is_prefetch(u) || !inside(u->ops[0]) || u->ops[0]->op == Op::Phi) continue;
+                if (u->dead || (u->op != Op::Load && u->op != Op::Store && (u->op != Op::VMem || u->imm & vop_arm)) || is_prefetch(u) || !inside(u->ops[0]) || u->ops[0]->op == Op::Phi) continue;
                 Linear a = linear(linear, u->ops[0], 0);
                 if (!a.ok || !a.iv || (u->op == Op::Store && u->ops[1] == u->ops[0])) continue;
                 Line* l = nullptr;
@@ -4338,7 +4338,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (calls(i)) lse_held_ = false;
         if (i == paired_ || post_[i->id]) return;
         if (!woven_.empty() && woven_[i->id] == 1) return;
-        if (i->op == Op::VMem && i->ops.size() > 1) return vector_fields(i);
+        // The ones from <arm_neon.h> are whole instructions already.
+        if (i->op == Op::VMem && i->ops.size() > 1 && !(i->imm & vop_arm)) return vector_fields(i);
         if (steps_pair(i)) return;
         if (is_vec_ty(i->ty) && i->op != Op::Load && i->op != Op::Phi && i->op != Op::Arg && i->op != Op::Call && i->op != Op::CallHi) {
             if (live(i)) vector(i);
