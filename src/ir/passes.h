@@ -50,6 +50,7 @@ bool reassociate_loop_chains(Function& f, bool self_loops = false);
 bool reassociate_by_height(Function& f);
 bool unswitch_loops(Function& f);
 bool promote_loop_loads(Function& f, bool reuse_only = false);
+bool reuse_values_over_paths(Function& f);
 bool promote_vector_buffers(Function& f);
 bool promote_loop_memory(const Module& m, Function& f, bool early = false);
 bool merge_duplicate_phis(Function& f);

@@ -538,6 +538,11 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             local_value_numbering(m, f);
             eliminate_dead_code(f);
         }
+        if (level >= 3 && reuse_values_over_paths(f)) {
+            checked_dominance(f, "loads from paths");
+            if (loops) local_value_numbering(m, f);
+            eliminate_dead_code(f);
+        }
         if (recips) simplify(f), simplify_rounds(f, 2, false);
         if (eliminate_dead_stores(m, f)) {
             eliminate_dead_code(f);
