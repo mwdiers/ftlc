@@ -564,6 +564,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             if (full && !small && vectorize_records(f)) simplify(f), eliminate_dead_code(f), checked_dominance(f, "records");
         if constexpr (target_has_neon)
             if (neon_shift_immediates(m, f)) eliminate_dead_code(f);
+        if (simplify_clips(f)) eliminate_dead_code(f);
         if (split_combined_stores(f)) eliminate_dead_code(f);
         if (split_reloaded_copies(f)) eliminate_dead_code(f);
         if (GATED(loops, reduce_counter_products(f))) eliminate_dead_code(f);
